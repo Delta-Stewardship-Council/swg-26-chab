@@ -1,0 +1,560 @@
+---
+title: "EDI SFE CyanoHABs station explo"
+format: html
+---
+
+# Explore data set locations
+
+## Set up
+
+```{r}
+#| label: load packages
+
+library(sf)
+library(deltamapr)
+library(tidyverse)
+library(ggrepel)
+library(ggspatial)
+
+```
+
+
+```{r}
+
+#basic stations map from deltamapr
+ggplot() +
+  geom_sf(data = WW_Delta)+
+  geom_sf(data = P_Stations, aes(color = Source))+
+  theme_bw()+
+  theme(legend.position = "bottom")
+
+#map with legal delta boundary
+ggplot() +
+  geom_sf(data = R_Delta, fill = NA, color = "red", linewidth = 0.8) +
+  theme_bw()
+```
+
+```{r}
+custom_colors <- c(
+  "#E41A1C", # Bright Red
+  "#377EB8", # Steel Blue
+  "#4DAF4A", # Kelly Green
+  "#984EA3", # Purple
+  "#FF7F00", # Vivid Orange
+  "#FFFF33", # Bright Yellow
+  "#A65628", # Warm Brown
+  "#F781BF", # Pink
+  "#00CED1", # Dark Turquoise
+  "#990099", 
+  "#000080", # Navy Blue
+  "#FFCC33", # 
+  "#333333"  # Charcoal Grey
+)
+
+deltamapr_station_map <-ggplot() +
+  geom_sf(data = WW_Delta, fill = "grey95", color = "grey75") +
+  geom_sf(
+    data = R_Delta,
+    fill = NA,             # Keeps the inside transparent so WW_Delta shows through
+    color = "black",       # Change to "red" or "firebrick" if you want it to stand out more
+    linewidth = 1,
+    linetype = "dotted"    # Optional: helps distinguish the legal boundary from waterways
+  ) +
+  geom_sf(
+    data = P_Stations,
+    aes(fill = Source, shape = Source),
+    size = 3,
+    color = "black",       # Black outline keeps bright colors like Yellow readable
+    stroke = 0.4
+  ) +
+  scale_fill_manual(values = custom_colors) +
+  scale_shape_manual(values = rep(21:25, length.out = 13)) +
+  guides(
+    fill = guide_legend(ncol = 4, byrow = TRUE),
+    shape = guide_legend(ncol = 4, byrow = TRUE)
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+```
+
+```{r}
+#plot only EMP stations
+
+# name color vector using all unique sources in P_Stations
+names(custom_colors) <- sort(unique(P_Stations$Source))
+
+# filter for unique EMP station names
+emp_stations <- subset(P_Stations, Source == "EMP")
+
+# plot only EMP stations keeping color and shape consistent with main map
+
+ggplot() +
+  geom_sf(data = WW_Delta, fill = "grey95", color = "grey75") +
+  geom_sf(
+    data = R_Delta,
+    fill = NA,
+    color = "black",
+    linewidth = 1.1,
+    linetype = "dotted",
+    lineend = "round"
+  ) +
+  geom_sf(
+    data = emp_stations,
+    aes(fill = Source, shape = Source),
+    size = 3,
+    color = "black",
+    stroke = 0.4
+  ) +
+  geom_text_repel(
+    data = emp_stations,
+    aes(label = Station, geometry = geometry),
+    stat = "sf_coordinates",
+    size = 4,
+    min.segment.length = 0,   # draws a short leader line if shifted
+    segment.color = "grey40",
+    segment.size = 0.3,
+    max.overlaps = Inf        # force all station names to display
+  ) +
+    annotation_scale(
+    location = "bl",         
+    width_hint = 0.25        
+  ) +
+  scale_fill_manual(values = custom_colors) +
+  scale_shape_manual(values = c("EMP" = 25)) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+```
+
+```{r}
+
+# put all three layers in same CRS (NAD83 / UTM Zone 10N, in meters)
+crs_utm <- 26910
+ww_utm  <- st_transform(WW_Delta, crs_utm)
+r_utm   <- st_transform(R_Delta, crs_utm)
+emp_utm <- st_transform(subset(P_Stations, Source == "EMP"), crs_utm)
+
+# create a map that zooms in on areas covering legal delta and all EMP stations
+bbox <- st_bbox(st_union(st_geometry(r_utm), st_geometry(emp_utm)))
+pad  <- 3000             # 3 km buffer
+
+ggplot() +
+  geom_sf(data = ww_utm, fill = "grey95", color = "grey75") +
+  geom_sf(
+    data = r_utm,
+    fill = NA,
+    color = "black",
+    linewidth = 1.1,
+    linetype = "dotted",
+    lineend = "round"
+  ) +
+  geom_sf(
+    data = emp_utm,
+    aes(fill = Source, shape = Source),
+    size = 3,
+    color = "black",
+    stroke = 0.4
+  ) +
+   geom_text_repel(
+    data = emp_utm,
+    aes(label = Station, geometry = geometry),
+    stat = "sf_coordinates",
+    size = 3.5,
+    box.padding = 0.35,        
+    point.padding = 0.25,      # keep text from touching the orange triangles
+    min.segment.length = 0,    # draw short line when a label is pushed away
+    segment.color = "grey35",
+    segment.size = 0.3,
+    max.overlaps = Inf         # every EMP station label is shown
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.3) +
+  coord_sf(
+    xlim = c(bbox["xmin"] - pad, bbox["xmax"] + pad),
+    ylim = c(bbox["ymin"] - pad, bbox["ymax"] + pad),
+    expand = FALSE
+  ) +
+  scale_fill_manual(values = c("EMP" = "darkorange")) +
+  scale_shape_manual(values = c("EMP" = 25)) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom",
+    axis.text = element_text(size = 12)
+  )
+
+```
+
+```{r}
+# map cleaning
+
+#dereplicate EMP stations
+# keep only the pelagic EMP stations (Phytoplankton + Water_quality) and drop duplicate station rows
+emp_hab_all <- subset(P_Stations, Source == "EMP" & Parameter %in% c("Phytoplankton", "Water_quality"))
+emp_hab <- emp_hab_all[!duplicated(emp_hab_all$Station), ]
+emp_utm <- st_transform(emp_hab, 26910)
+emp_hab_utm <- st_transform(emp_hab, crs_utm) 
+
+# create a map that zooms in on areas covering legal delta and all EMP stations
+bbox <- st_bbox(st_union(st_geometry(r_utm), st_geometry(emp_hab_utm)))
+pad  <- 3000             # 3 km buffer
+
+ggplot() +
+  geom_sf(data = ww_utm, fill = "grey95", color = "grey75") +
+  geom_sf(
+    data = r_utm,
+    fill = NA,
+    color = "black",
+    linewidth = 1.1,
+    linetype = "dotted",
+    lineend = "round"
+  ) +
+  geom_sf(
+    data = emp_utm,
+    aes(fill = Source, shape = Source),
+    size = 3,
+    color = "black",
+    stroke = 0.4
+  ) +
+   geom_text_repel(
+    data = emp_utm,
+    aes(label = Station, geometry = geometry),
+    stat = "sf_coordinates",
+    size = 3.5,
+    box.padding = 0.35,        
+    point.padding = 0.25,      # keep text from touching the orange triangles
+    min.segment.length = 0,    # draw short line when a label is pushed away
+    segment.color = "grey35",
+    segment.size = 0.3,
+    max.overlaps = Inf         # every EMP station label is shown
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.3) +
+  coord_sf(
+    xlim = c(bbox["xmin"] - pad, bbox["xmax"] + pad),
+    ylim = c(bbox["ymin"] - pad, bbox["ymax"] + pad),
+    expand = FALSE
+  ) +
+  scale_fill_manual(values = c("EMP" = "darkorange")) +
+  scale_shape_manual(values = c("EMP" = 25)) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom",
+    axis.text = element_text(size = 12)
+  )
+
+```
+
+```{r}
+
+# Kurobe EDI dataset stations
+clean_chabs <- subset(
+  SFE_CHAB_2014_2019,
+  (is.na(DWR_Site) | !grepl("rep$", DWR_Site, ignore.case = TRUE)) &
+  !is.na(Lat) & !is.na(Lon)
+)
+
+# build a temporary site ID that falls back to EMP_Site when DWR_Site is NA
+clean_chabs$site_id <- ifelse(
+  !is.na(clean_chabs$DWR_Site) & clean_chabs$DWR_Site != "",
+  clean_chabs$DWR_Site,
+  clean_chabs$EMP_Site
+)
+
+# keep all 15 unique stations from this dataset 
+sfe_chabs_2014_2019_stations <- clean_chabs[!duplicated(clean_chabs$site_id), c("DWR_Site", "EMP_Site", "Lat", "Lon")]
+nrow(sfe_chabs_2014_2019_stations)
+
+# filter to just the 5 non-EMP stations for your map
+dwr_hab_sites <- subset(
+  sfe_chabs_2014_2019_stations,
+  is.na(EMP_Site) | EMP_Site == ""
+)
+
+# convert those 5 stations to sf and transform to EPSG:26910
+dwr_hab_utm <- st_as_sf(
+  dwr_hab_sites,
+  coords = c("Lon", "Lat"),
+  crs = 4326,
+  remove = FALSE
+) |>
+  st_transform(26910)
+
+```
+
+```{r}
+# map all Kurobe EDI stations onto EMP stations, changing the EMP stations not sampled in this study to gray
+
+emp_10_codes <- na.omit(sfe_chabs_2014_2019_stations$EMP_Site)
+emp_10_codes <- emp_10_codes[emp_10_codes != ""]
+
+emp_utm$Group <- ifelse(
+  emp_utm$Station %in% emp_10_codes,
+  "EMP (sampled in Special Study)",
+  "EMP (not sampled)"
+)
+
+# label the 5 non-EMP stations as their own group
+dwr_hab_utm$Group <- "DWR CyanoHAB Special Study 2014-2019"
+
+# combine all stations into one clean sf table
+all_stations_utm <- rbind(
+  data.frame(
+    Label = emp_utm$Station,
+    Group = emp_utm$Group,
+    geometry = st_geometry(emp_utm)
+  ),
+  data.frame(
+    Label = dwr_hab_utm$DWR_Site,
+    Group = dwr_hab_utm$Group,
+    geometry = st_geometry(dwr_hab_utm)
+  )
+) |>
+  st_as_sf()
+
+# set legend display order
+legend_levels <- c(
+  "DWR CyanoHAB Special Study 2014-2019",
+  "EMP (sampled in Special Study)",
+  "EMP (not sampled)"
+)
+all_stations_utm$Group <- factor(all_stations_utm$Group, levels = legend_levels)
+
+# update bounding box
+bbox <- st_bbox(st_union(st_geometry(r_utm), st_geometry(all_stations_utm)))
+pad  <- 4500
+
+ggplot() +
+  geom_sf(data = ww_utm, fill = "#DCEEF8", color = "#B5D5E8") + # blue water 
+  geom_sf(
+    data = r_utm,
+    fill = NA,
+    color = "grey50",       
+    linewidth = 1.1,
+    linetype = "dotted",
+    lineend = "round"
+  ) +
+  # plot background light-grey EMP stations first so the 15 highlighted orange sites sit on top
+  geom_sf(
+    data = subset(all_stations_utm, Group == "EMP (not sampled)"),
+    aes(fill = Group, shape = Group),
+    size = 3.5,
+    color = "black",
+    stroke = 0.45
+  ) +
+  geom_sf(
+    data = subset(all_stations_utm, Group != "EMP (not sampled)"),
+    aes(fill = Group, shape = Group),
+    size = 4.2,
+    color = "black",
+    stroke = 0.5
+  ) +
+  geom_text_repel(
+    data = all_stations_utm,
+    aes(label = Label, geometry = geometry),
+    stat = "sf_coordinates",
+    size = 4.0,
+    fontface = "bold",      
+    box.padding = 0.4,
+    point.padding = 0.3,
+    min.segment.length = 0,
+    segment.color = "grey35",
+    segment.size = 0.3,
+    max.overlaps = Inf
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.25) +
+  coord_sf(
+    xlim = c(bbox["xmin"] - pad, bbox["xmax"] + pad),
+    ylim = c(bbox["ymin"] - pad, bbox["ymax"] + pad),
+    expand = FALSE
+  ) +
+  scale_fill_manual(
+    name = NULL,
+    breaks = legend_levels,  # enforces legend order
+    values = c(
+      "DWR CyanoHAB Special Study 2014-2019" = "darkorange",
+      "EMP (sampled in Special Study)"       = "darkorange",
+      "EMP (not sampled)"                    = "lightgrey"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    breaks = legend_levels,  # matches fill breaks so legends stay merged
+    values = c(
+      "DWR CyanoHAB Special Study 2014-2019" = 22, # fillable square
+      "EMP (sampled in Special Study)"       = 25, # upside-down triangle
+      "EMP (not sampled)"                    = 25  # upside-down triangle
+    )
+  ) +
+  guides(
+    fill = guide_legend(ncol = 1, override.aes = list(size = 4.5)),
+    shape = guide_legend(ncol = 1)
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 12),
+    axis.text = element_text(size = 12)
+  )
+
+```
+
+```{r}
+# fine tune the map
+
+cities_df <- data.frame(
+  City = c("Sacramento", "Stockton", "Oakland"),
+  Lon  = c(-121.4944, -121.2908, -122.2712),
+  Lat  = c(38.5816, 37.9577, 37.8044)
+)
+
+cities_utm <- st_as_sf(cities_df, coords = c("Lon", "Lat"), crs = 4326) |>
+  st_transform(26910)
+
+
+sfe_chabs_2014_2019_map <- ggplot() +
+  geom_sf(data = ww_utm, fill = "#DCEEF8", color = "#B5D5E8") + # blue water 
+  geom_sf(
+    data = r_utm,
+    fill = NA,
+    color = "grey50",        # light gray dotted boundary
+    linewidth = 1.1,
+    linetype = "dotted",
+    lineend = "round"
+  ) +
+    geom_sf(
+    data = cities_utm,
+    shape = 16,
+    size = 2.2,
+    color = "grey45"
+  ) +
+  geom_sf_text(
+    data = cities_utm,
+    aes(label = City),
+    size = 3.8,
+    fontface = "italic",
+    color = "grey35",
+    nudge_x = 1800,   # shifts city names slightly east onto land
+    hjust = 0
+  ) +
+  # plot background light-grey EMP stations first so the 15 highlighted orange sites sit on top
+  geom_sf(
+    data = subset(all_stations_utm, Group == "EMP (not sampled)"),
+    aes(fill = Group, shape = Group),
+    size = 3.5,
+    color = "black",
+    stroke = 0.45
+  ) +
+  geom_sf(
+    data = subset(all_stations_utm, Group != "EMP (not sampled)"),
+    aes(fill = Group, shape = Group),
+    size = 4.2,
+    color = "black",
+    stroke = 0.5
+  ) +
+  geom_text_repel(
+    data = all_stations_utm,
+    aes(label = Label, geometry = geometry),
+    stat = "sf_coordinates",
+    size = 4.0,
+    fontface = "bold",       
+    box.padding = 0.4,
+    point.padding = 0.3,
+    min.segment.length = 0,
+    segment.color = "grey35",
+    segment.size = 0.3,
+    max.overlaps = Inf
+  ) +
+  annotation_scale(location = "bl", width_hint = 0.25) +
+  coord_sf(
+    xlim = c(bbox["xmin"] - pad, bbox["xmax"] + pad),
+    ylim = c(bbox["ymin"] - pad, bbox["ymax"] + pad),
+    expand = FALSE
+  ) +
+  scale_fill_manual(
+    name = NULL,
+    breaks = legend_levels,  # enforce legend order
+    values = c(
+      "DWR CyanoHAB Special Study 2014-2019" = "darkorange",
+      "EMP (sampled in Special Study)"       = "darkorange",
+      "EMP (not sampled)"                    = "lightgrey"
+    )
+  ) +
+  scale_shape_manual(
+    name = NULL,
+    breaks = legend_levels,  # matches fill breaks so legends stay merged
+    values = c(
+      "DWR CyanoHAB Special Study 2014-2019" = 22, # fillable square
+      "EMP (sampled in Special Study)"       = 25, # upside-down triangle
+      "EMP (not sampled)"                    = 25  # upside-down triangle
+    )
+  ) +
+  guides(
+    fill = guide_legend(ncol = 1, override.aes = list(size = 4.5)),
+    shape = guide_legend(ncol = 1)
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 12),
+    axis.text = element_text(size = 12)
+  )
+  
+```
+
+```{r}
+
+# filter for other stations with water quality data from deltamapr
+wq_stations <- P_Stations %>%
+  filter(Source %in% c("CDEC", "USGS_CAWSC", "USGS_SFBS"))
+
+# add to existing map of dwr sfe cyanoHABs special study stations
+sfe_chabs_2014_2019_wq_stations_map <- sfe_chabs_2014_2019_map +
+  geom_sf(
+    data = wq_stations,
+    aes(color = Source), 
+    size = 3,
+    alpha = 0.85
+  ) +
+  scale_color_manual(
+    name = "Monitoring Source",
+    values = c(
+      "CDEC" = "#1b9e77",
+      "USGS_CAWSC" = "#ffcc33",
+      "USGS_SFBS" = "#7570b3"
+    )
+  )
+
+sfe_chabs_2014_2019_wq_stations_map
+
+```
+
+## Save maps
+```{r}
+
+save_plot(
+  filename = "molecular/qpcr/figures/sfe_chabs_2014_2019_map.png", # Replace with your desired file name and extension (.png, .pdf, etc.)
+  plot = sfe_chabs_2014_2019_map,
+  base_width = 8,   # Adjust width in inches as needed
+  base_height = 8,  # Adjust height in inches as needed
+  dpi = 300         # High resolution for figures
+)
+
+```
+
+```{r}
+# this saves the basic deltamapr package station map but with colors and shapes that make it easier to read
+
+save_plot(
+  filename = "molecular/qpcr/figures/deltamapr_station_map.png", # Replace with your desired file name and extension (.png, .pdf, etc.)
+  plot = deltamapr_station_map,
+  base_width = 8,   # Adjust width in inches as needed
+  base_height = 8,  # Adjust height in inches as needed
+  dpi = 300         # High resolution for figures
+)
+
+
+```
