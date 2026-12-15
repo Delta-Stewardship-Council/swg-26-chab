@@ -222,29 +222,29 @@ rm(mindate, maxdate)
 ```
 
 ```{r}
-#Now grab the data (this is for daily sensor chl only in ug/l)
+#Now grab the daily chl and temp data
 delta_chl_data_1 <- dataRetrieval::read_waterdata_continuous(monitoring_location_id = lu_delta_chl_sites,
-                              parameter_code = "32316",
+                              parameter_code = c("32316", "00010"),   # chlorophyll fluorescence, water temperature (°C)
                               time = c(date_limit_1, date_limit_2)
                               )
                               
 delta_chl_data_2 <- dataRetrieval::read_waterdata_continuous(monitoring_location_id = lu_delta_chl_sites,
-                              parameter_code = "32316",
+                              parameter_code = c("32316", "00010"),   # chlorophyll fluorescence, water temperature (°C)
                               time = c(date_limit_2, date_limit_3)
                               )
                               
 delta_chl_data_3 <- dataRetrieval::read_waterdata_continuous(monitoring_location_id = lu_delta_chl_sites,
-                              parameter_code = "32316",
+                              parameter_code = c("32316", "00010"),   # chlorophyll fluorescence, water temperature (°C)
                               time = c(date_limit_3, date_limit_4)
                               )
                               
 delta_chl_data_4 <- dataRetrieval::read_waterdata_continuous(monitoring_location_id = lu_delta_chl_sites,
-                              parameter_code = "32316",
+                              parameter_code = c("32316", "00010"),   # chlorophyll fluorescence, water temperature (°C)
                               time = c(date_limit_4, date_limit_5)
                               )
                               
 delta_chl_data_5 <- dataRetrieval::read_waterdata_continuous(monitoring_location_id = lu_delta_chl_sites,
-                              parameter_code = "32316",
+                              parameter_code = c("32316", "00010"),   # chlorophyll fluorescence, water temperature (°C)
                               time = c(date_limit_5, date_limit_6)
                               )
 
@@ -256,11 +256,36 @@ rm(date_limit_1, date_limit_2, date_limit_3, date_limit_4, date_limit_5, date_li
 delta_chl_data <- rbind(delta_chl_data_1, delta_chl_data_2, delta_chl_data_3, delta_chl_data_4, delta_chl_data_5)
 summary(delta_chl_data)
 
+#Pivot
+delta_chl_data <- delta_chl_data %>%
+  select(monitoring_location_id, time, parameter_code, value) %>%
+  mutate(parameter_code = recode(parameter_code,
+                                 "32316" = "fchl_ugl",
+                                 "00010" = "temp_c")) %>%
+  pivot_wider(names_from = parameter_code, values_from = value) %>%
+  { if (inherits(., "sf")) sf::st_drop_geometry(.) else . } %>%   # drop geometry if present
+  as_tibble() %>%
+  mutate(across(where(is.list),
+                ~ map_dbl(.x, function(v) if (length(v) == 0) NA_real_ else as.numeric(v[[1]])))) %>%
+                  filter(!is.na(fchl_ugl))
+
+class(delta_chl_data$fchl_ugl)   # should now be "numeric"
+  filter(!is.na(fchl_ugl))
+
 rm(delta_chl_data_1, delta_chl_data_2, delta_chl_data_3, delta_chl_data_4, delta_chl_data_5)
 ```
 
+#Make data subset for later sensor comparison
 ```{r}
-#Grab only daytime data and average daily and correct per the EXO bias correction formula in Richardson, 2025
+usgs_ss_dates <- read.csv("data/bespoke_datasets/lu_sb_dates.csv")$x
+
+ss_date_filter_usgs_cm <- delta_chl_data %>% 
+  mutate(date = as.Date(time)) %>%
+  filter(date %in% usgs_ss_dates)
+```
+
+```{r}
+#Grab only sweet spot data (Jassby paper) data and average daily
 delta_chl_data$hour <- as.numeric(format(delta_chl_data$time, "%H"))
 
 delta_chl_data$TOD <- ifelse(delta_chl_data$hour %in% c(11, 12, 13), "keep", "remove")
@@ -270,9 +295,9 @@ daytime_delta_chl_data <- delta_chl_data %>% filter(TOD == "keep")
 
 avg_daytime_usgs_delta_chl_data <- daytime_delta_chl_data %>%
   group_by(date, monitoring_location_id)%>%
-  mutate(avg_fchl = mean(value)) %>%
-  mutate(fchl_corr = 1.29*avg_fchl+0.33)%>% #Richardson EXO correction (these data should already be temp corrected)
-  select(date, monitoring_location_id, avg_fchl)%>%
+  mutate(avg_fchl = mean(fchl_ugl),
+        avg_temp = mean(temp_c)) %>%
+  select(date, monitoring_location_id, avg_fchl, avg_temp)%>%
   distinct() %>% ungroup()
 ```
 
@@ -296,13 +321,24 @@ avg_daytime_usgs_delta_chl_data <- avg_daytime_usgs_delta_chl_data%>%
   avg_daytime_usgs_delta_chl_data <- avg_daytime_usgs_delta_chl_data%>%
     rename(station = monitoring_location_id)
 
+```
+
+# Apply to data subset for later sensor comparison and remove unneccessary objects
+```{r}
+ss_date_filter_usgs_cm <- ss_date_filter_usgs_cm %>%
+  left_join(
+    unique_locations,
+    by = "monitoring_location_id"
+  ) %>%
+    rename(station = monitoring_location_id)
+
 rm(coords, daytime_delta_chl_data, delta_chl_data, delta_chl_sites, deltasite_metadata, unique_locations, lu_delta_chl_sites)
 ```
 
 ### DWR real time monitoring
 ```{r}
 #uses EDI access key that will be specific to each user.
-#edi_key <- "Your key"
+#edi_key <- "your key"
 
 scope    <- "edi"
 id       <- 1177
@@ -361,7 +397,12 @@ rm(id, revision, ent_lines, res, station_codes)
 ```
 
 ```{r}
-#correct EXO chl data and make daytime averages
+cm_dwr_usgs_ss_filter <- CM_DWR %>% 
+  filter(date %in% usgs_ss_dates)
+```
+
+```{r}
+#make daytime averages
  CM_DWR <- CM_DWR %>% 
   mutate(hour = hour(time))
 
@@ -370,17 +411,13 @@ CM_DWR$TOD <- ifelse(CM_DWR$hour %in% c(11, 12, 13), "keep", "remove")
 CM_DWR <- CM_DWR %>% filter(TOD == "keep")
 
 avg_daytime_dwr_delta_chl_data <- CM_DWR %>%
-  mutate(chl_tempcorr = Chl/(1+(0.01*(watertemperature-25))))%>% #Watras temerature correction
-  mutate(fchl_corr = if_else(instrument == "EXO", 1.29*chl_tempcorr+0.33, chl_tempcorr))%>% #Richardson EXO correction
   group_by(date, station, instrument)%>%
-  mutate(avg_fchl = mean(fchl_corr)) %>%
-  select(date, station, avg_fchl, instrument)%>%
+  mutate(avg_fchl = mean(Chl),
+  avg_temp = mean(watertemperature)) %>%
+  select(date, station, avg_fchl, avg_temp, instrument)%>%
   filter(!is.na(avg_fchl))%>% 
   distinct()%>% 
   ungroup() 
-
-
-summary(avg_daytime_dwr_delta_chl_data)
 ```
 
 ```{r}
@@ -393,7 +430,18 @@ avg_daytime_dwr_delta_chl_data <- avg_daytime_dwr_delta_chl_data %>%
     stations,
     by = "station"
   )
-  rm(CM_DWR, stations)
+
+```
+
+# Now add to sensor comp file
+```{r}
+cm_dwr_usgs_ss_filter <- cm_dwr_usgs_ss_filter %>%
+  left_join(
+    stations,
+    by = "station"
+  )
+
+rm(CM_DWR, stations)
 ```
 
 ### DWR NCRO real time monitoring
@@ -454,6 +502,11 @@ cm_ncro <- map(station_codes, load_station) %>% list_rbind()
 rm(edi_key, scope, id, revision, base, ent_lines, res, station_codes, instruments)
 ```
 
+# Filter sensor comp file
+```{r}
+cm_ncro_filter_usgs_ss <- cm_ncro %>% filter(as.Date(Date_Time) %in% usgs_ss_dates)
+```
+
 ```{r}
 # calculate daytime averages and add metadata
 cm_ncro <- cm_ncro %>% 
@@ -466,16 +519,13 @@ cm_ncro <- cm_ncro %>% filter(TOD == "keep")
 
 avg_daytime_ncro_delta_chl_data <- cm_ncro %>%
     mutate(date = as_date(datetime))%>%
-    mutate(chl_tempcorr = Chlorophyll/(1+(0.01*(Water_Temperature-25))))%>% #Watras temerature correction
-    mutate(fchl_corr = if_else(instrument == "EXO", 1.29*chl_tempcorr+0.33, Chlorophyll))%>% #Richardson EXO correction
     group_by(date, station, instrument)%>%
-    mutate(avg_fchl = mean(fchl_corr)) %>%
-    select(date, station, avg_fchl, instrument)%>%
+    mutate(avg_fchl = mean(Chlorophyll),
+    avg_temp = mean(Water_Temperature)) %>%
+    select(date, station, avg_fchl, avg_temp, instrument)%>%
     filter(!is.na(avg_fchl))%>% 
     distinct()%>% 
     ungroup() 
-
-summary(avg_daytime_ncro_delta_chl_data)
 ```
 
 ```{r}
@@ -485,22 +535,50 @@ avg_daytime_ncro_delta_chl_data  <- avg_daytime_ncro_delta_chl_data  %>%
     by = "station"
   )
 
-rm(cm_ncro, stations)
+cm_ncro_filter_usgs_ss <- cm_ncro_filter_usgs_ss %>%
+  left_join(
+    stations,
+    by = "station"
+  )
+
+rm(cm_ncro, stations, edi_url, load_station, read_edi_entity)
 ```
 
-## Combine all continuous monitoring chlorophyll data
+## Combine all continuous monitoring chlorophyll data and create sensor comp file
 
 ```{r}
 avg_daytime_usgs_delta_chl_data$instrument <- "EXO"
-
 avg_daytime_dwr_delta_chl_data$group <- "dwr_rtm"
 avg_daytime_ncro_delta_chl_data$group <- "dwr_ncro"
 avg_daytime_usgs_delta_chl_data$group <- "usgs"
+
 cm_daytime_avg_chl <- rbind(avg_daytime_dwr_delta_chl_data, avg_daytime_ncro_delta_chl_data, avg_daytime_usgs_delta_chl_data)
 
-rm(avg_daytime_dwr_delta_chl_data, avg_daytime_ncro_delta_chl_data, avg_daytime_usgs_delta_chl_data)
+ss_date_filter_usgs_cm <- ss_date_filter_usgs_cm %>% 
+  rename(datetime = time) %>% 
+  mutate(group = "usgs",
+  instrument = "EXO") %>%
+  select(datetime, station, latitude, longitude, fchl_ugl, temp_c, instrument, group)
+
+cm_dwr_usgs_ss_filter <- cm_dwr_usgs_ss_filter %>%
+  mutate(group = "dwr_rtm") %>%
+  rename(fchl_ugl = Chl,
+  temp_c = watertemperature) %>%
+  select(datetime, station, latitude, longitude, fchl_ugl, temp_c, instrument, group)
+
+cm_ncro_filter_usgs_ss <- cm_ncro_filter_usgs_ss %>% 
+  mutate(group = "dwr_ncro")%>%
+  rename(datetime = Date_Time,
+  fchl_ugl = Chlorophyll,
+  temp_c = Water_Temperature)%>%
+  select(datetime, station, latitude, longitude, fchl_ugl, temp_c, instrument, group)
+
+cm_chl_for_comp <- rbind(ss_date_filter_usgs_cm, cm_ncro_filter_usgs_ss, cm_dwr_usgs_ss_filter)
+
+rm(avg_daytime_dwr_delta_chl_data, avg_daytime_ncro_delta_chl_data, avg_daytime_usgs_delta_chl_data, ss_date_filter_usgs_cm, cm_ncro_filter_usgs_ss, cm_dwr_usgs_ss_filter, usgs_ss_dates)
 
 #write.csv(cm_daytime_avg_chl, file = "data/01_processed/01_chl_cm_midday_avg.csv")
+#write.csv(cm_chl_for_comp, file ="data/bespoke_datasets/cm_chl_for_comp.csv")
 ```
 
 ## Shaela's Workspace (Emily jumping in too :) 
