@@ -42,20 +42,29 @@ rm(sb_data_1, sb_data_2, sb_data_3)
 
 sb_data <- sb_data %>% 
     mutate(date = as.Date(datetime),
-    group = "usgs") %>%
+    group = "usgs",
+    avg_temp = "") %>%
     filter(between(date, mindate, maxdate))
 
 #EMP
 
 iep_data <- read.csv("data//01_processed//01_chl_iep.csv")
 iep_data <- iep_data %>% 
-  mutate(date = as.Date(date))%>%
+  mutate(date = as.Date(date),
+  avg_temp = "")%>%
   filter(between(date, mindate, maxdate))
 
 #EDI
 ## TBD
 
 rm(mindate, maxdate)
+```
+
+# Create a lookup table of usgs special study dates dates for later comparisons.
+```{r}
+usgs_ss_dates <- unique(as.Date(sb_data$datetime))
+#write.csv(usgs_ss_dates, "data//bespoke_datasets/lu_sb_dates.csv")
+rm(usgs_ss_dates)
 ```
 
 ## Combine the data
@@ -79,7 +88,8 @@ iep_data <- iep_data %>%
     filter(is.na(depth)| depth <=2) %>%
     select(-datetime, -X, -depth, -chla_rmk) %>%
     rename(chl_ugl = chla)%>%     
-    mutate(chl_ugl = round(chl_ugl, 2)) %>% 
+    mutate(chl_ugl = round(chl_ugl, 2),
+    ) %>% 
     distinct()
 
 chl_data <- rbind(cm_data, sb_data, iep_data)
@@ -117,120 +127,141 @@ chl_data <- chl_data %>% mutate(group = case_when(
 chl_data <- chl_data %>%
   arrange(date) %>%
   mutate(sample_id = row_number())
-
-#locs just for ArcPro
-ds_chl <- chl_data %>% filter(sample_type == "discrete") 
-
-ds_locs <- ds_chl %>% 
-  select(sample_id, latitude, longitude)
-  # export for ArcPro Analysis
-
-write.csv(ds_locs, "data\\bespoke_datasets\\ds_locs_20261117.csv")
-
-# Create sensor-only datasets
-sensor_chl <- chl_data %>% filter(!sample_type == "discrete")
-
-sensor_dates_v_ds <- read.csv("data\\bespoke_datasets\\sensor_dates_v_ds")
-sensor_dates_v_ds <- sensor_dates_v_ds  %>% mutate(
-  date = as.Date(date))
-ID_sensor_near_ds_sensor_only <- inner_join(sensor_dates_v_ds, sensor_chl, by = join_by(date == date)) %>% select(latitude, longitude, sample_id) %>% distinct()
-
-datefilter <- read.csv("data\\bespoke_datasets\\date_filter_sensor_v_sensor.csv")
-datefilter <- datefilter %>% mutate(
-  date = as.Date(date)) %>% select(date)
-
-ID_dwr_near_usgs_id_filter <- inner_join(datefilter, sensor_chl, by = join_by(date == date)) %>% select(latitude, longitude, sample_id, group) %>% distinct()
-
-
-write.csv(ID_sensor_near_ds_sensor_only, "data\\bespoke_datasets\\ID_sensor_near_ds_sensor_only.csv")
-write.csv(ID_dwr_near_usgs_id_filter, "data\\bespoke_datasets\\ID_sensor_near_sensor.csv")
 ```
 
+# create ds v sensor dataset
 
 ```{r}
-# After Arcpro nearest spatial neightbors analysis join in metadata, filter by near time
-ds_near_sensor <- read.csv("data//bespoke_datasets//ID_ds_near_sensor.csv")
-sensors_dwr_near_usgs <- read.csv("data//bespoke_datasets//ID_sensors_cemp_near_usgs.csv")
+
+max_dist_station_m <- 500   # discrete sample to station sensor (m)
+max_dist_map_m     <- 100   # discrete sample to mapping point (m); mapping is dense, so keep this tight
+crs_m      <- 3310          # California Albers (metres)
+wb_tol_m   <- 75            # waterbody assignment tolerance (m)
+max_ugl    <- 50            # readings above this are unreliable
+
+# network-level DWR sensor factors from the sensor-to-sensor comparison.
+# Names must match sensor `group` values; if CEMP is the network called RTM
+
+
+usgs_labs     <- c("menlo", "nwql_cal", "nwql_cbl", "cawsc")
+excluded_labs <- c("ucd")
+
+# how mapping rows are identified -- EDIT if needed:
+# USGS CAWSC sensor rows with no station name
+is_mapping <- function(d) d$group == "usgs_cawsc" & (is.na(d$station) | d$station == "")
 ```
 
-```{r}
-#Clean a discrete near sensor dataset
-ds_near_sensor <- left_join(ds_near_sensor, chl_data, by = join_by(ds_sample_id == sample_id))
-ds_near_sensor <- ds_near_sensor %>%
-  rename(ds_date = date,
-         ds_longitude = longitude,
-         ds_latitude = latitude,
-         ds_station = station,
-         ds_chl_ug_l = chl_ugl,
-         ds_group = group,
-         ds_lab = lab) %>%
-  select(-sample_type)
-ds_near_sensor <- left_join(ds_near_sensor, chl_data, by = join_by(sensor_sample_id == sample_id))
-ds_near_sensor <- ds_near_sensor %>%
-  rename(sensor_date = date,
-         sensor_longitude = longitude,
-         sensor_latitude = latitude,
-         sensor_station = station,
-         sensor_chl_ug_l = chl_ugl,
-         sensor_group = group) %>%
-  select(-lab, -sample_type)
+# Data
 
-ds_near_sensor_filtered <- ds_near_sensor %>%
-  filter(abs(as.numeric(difftime(
-    ds_date, sensor_date, units = "days"
-  ))) == 1)   %>%
-  group_by(sensor_date) %>%
-  slice_min(NEAR_DIST, n = 1, with_ties = FALSE) %>%
+```{r}
+#| label: data
+chl <- chl_data %>%
+  mutate(date     = as.Date(date),
+         avg_temp = suppressWarnings(as.numeric(avg_temp)),
+         chl_ugl  = as.numeric(chl_ugl))
+
+ds <- chl %>%
+  filter(sample_type == "discrete", !is.na(chl_ugl), !lab %in% excluded_labs)
+
+cm <- chl %>%
+  filter(sample_type %in% c("6600", "EXO"), !is.na(chl_ugl)) %>%   # excludes CTD regression values
+  mutate(platform = if_else(is_mapping(.), "mapping", "station"),
+         group    = if_else(platform == "mapping", "usgs_mapping", group),
+         station  = if_else(platform == "mapping", paste0("map_", date), station))  # survey day as cluster
+
+cm_station <- cm %>%
+  filter(platform == "station") %>%
+  group_by(platform, group, station, date, sample_type) %>%     # same-sensor duplicates: average
+  summarise(chl_ugl   = mean(chl_ugl, na.rm = TRUE),
+            avg_temp  = mean(avg_temp, na.rm = TRUE),
+            latitude  = first(latitude),
+            longitude = first(longitude),
+            lab       = first(lab),
+            sample_id = min(sample_id),
+            .groups   = "drop") %>%
+  group_by(station, date) %>%                                    # sensor swaps: keep EXO
+  slice_max(sample_type == "EXO", n = 1, with_ties = FALSE) %>%
   ungroup()
 
-#Export for more detailed comparison in 00_workbook.
-#write.csv(ds_near_sensor_filtered, "data//bespoke_datasets//ds_near_sensor_20261112ER.csv")
+cm <- bind_rows(cm_station, filter(cm, platform == "mapping"))   # mapping points untouched
+
+count(cm, platform, group)
+cm %>% filter(platform == "station") %>% count(station, date) %>% filter(n > 1) %>% nrow()   # 0
+```
+
+# Match each discrete sample to the nearest station sensor and the nearest mapping point (same day)
+
+```{r}
+#| label: match
+ds_sf <- ds %>% st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE) %>%
+  st_transform(crs_m)
+
+match_platform <- function(plat, max_d) {
+  b_all <- cm %>% filter(platform == plat) %>%
+    st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE) %>%
+    st_transform(crs_m)
+  dates <- intersect(unique(ds_sf$date), unique(b_all$date))
+  map_dfr(dates, function(d) {
+    a   <- ds_sf[ds_sf$date == d, ]
+    b   <- b_all[b_all$date == d, ]
+    idx <- st_nearest_feature(a, b)
+    tibble(ds_sample_id = a$sample_id,
+           cm_sample_id = b$sample_id[idx],
+           dist_m       = as.numeric(st_distance(a, b[idx, ], by_element = TRUE)))
+  }) %>%
+    filter(dist_m <= max_d) %>%
+    mutate(platform = plat)
+}
+
+matches <- bind_rows(
+  match_platform("station", max_dist_station_m),
+  match_platform("mapping", max_dist_map_m)
+)
+
+pairs_raw <- matches %>%
+  left_join(rename_with(ds, ~ paste0("ds_", .x)), by = "ds_sample_id") %>%
+  left_join(rename_with(select(cm, -platform), ~ paste0("cm_", .x)), by = "cm_sample_id")
+
+# each discrete sample used at most once per platform
+pairs_raw %>% count(platform, ds_sample_id) %>% filter(n > 1) %>% nrow()   # should be 0
+count(pairs_raw, platform)
+```
+
+# Same-waterbody check
+
+```{r}
+#| label: waterbody
+basemap <- st_read("data/shapefiles/WW_Delta.shp", quiet = TRUE) %>%
+  st_make_valid() %>%
+  st_transform(crs_m)
+
+assign_wb <- function(pts, polys = basemap, name_col = "HNAME", tol_m = wb_tol_m) {
+  stopifnot(name_col %in% names(polys))
+  polys   <- st_transform(polys, st_crs(pts))
+  nms     <- as.character(polys[[name_col]])
+  inside  <- st_intersects(pts, polys)
+  n_hits  <- lengths(inside)
+  first   <- vapply(inside, function(h) if (length(h)) h[1] else NA_integer_, integer(1))
+  nearest <- st_nearest_feature(pts, polys)
+  d_near  <- as.numeric(st_distance(pts, polys[nearest, ], by_element = TRUE))
+  ifelse(n_hits >= 1, nms[first], ifelse(d_near <= tol_m, nms[nearest], NA_character_))
+}
+
+pts <- function(d, lon, lat) st_as_sf(d, coords = c(lon, lat), crs = 4326) %>% st_transform(crs_m)
+
+pairs_wb <- pairs_raw %>%
+  mutate(ds_wb   = assign_wb(pts(pairs_raw, "ds_longitude", "ds_latitude")),
+         cm_wb   = assign_wb(pts(pairs_raw, "cm_longitude", "cm_latitude")),
+         same_wb = !is.na(ds_wb) & !is.na(cm_wb) & ds_wb == cm_wb)
+
+count(pairs_wb, platform, same_wb)
 ```
 
 ```{r}
-#clean an DWR sensor near USGS sensor dataset
-sensors_dwr_near_usgs <- left_join(sensors_dwr_near_usgs, chl_data, by = join_by(dwr_sample_id == sample_id))
-sensors_dwr_near_usgs <- sensors_dwr_near_usgs %>%
-  rename(dwr_date = date,
-         dwr_longitude = longitude,
-         dwr_latitude = latitude,
-         dwr_station = station,
-         dwr_chl_ug_l = chl_ugl,
-         dwr_group = group) %>%
-  select(-sample_type, -lab)
+sensor_v_ds_df <- pairs_wb %>% 
+  filter(same_wb == "TRUE") %>% 
+  rename(waterbody = ds_wb)%>% 
+  select(-ds_avg_temp, - cm_lab, -same_wb, -cm_wb)
 
-sensors_dwr_near_usgs <- left_join(sensors_dwr_near_usgs, chl_data, by = join_by(usgs_sample_id == sample_id))
-sensors_dwr_near_usgs <- sensors_dwr_near_usgs %>%
-  rename(usgs_date = date,
-         usgs_longitude = longitude,
-         usgs_latitude = latitude,
-         usgs_station = station,
-         usgs_chl_ug_l = chl_ugl,
-         usgs_group = group) %>%
-  select(-sample_type, -lab, -NEAR_RANK, -dwr_sample_id, -usgs_sample_id, -dwr_group, -usgs_group)
-
-sensors_dwr_near_usgs_filtered <- sensors_dwr_near_usgs %>%
-  filter(abs(as.numeric(difftime(
-    dwr_date, usgs_date, units = "days"
-  ))) ==5)  %>%
-  group_by(usgs_date) %>%
-  slice_min(NEAR_DIST, n = 1, with_ties = FALSE) %>%
-  ungroup()
-
-#Export for more detailed comparison in 00_workbook.
-#write.csv(sensors_ncro_near_usgs_filtered, "data//bespoke_datasets//dwr_near_usgs_filtered.csv")
-```
-
-#Create 02 combined data file that's appropriate for synthesis
-
-```{r}
-
-#00 data exploration for discrete data indicated that DOP data were not comparable to all other data (and the rest were comparable to one another, so we'll remove it from our dataset)
-
-chl_data <- chl_data %>% filter(!group == "usbr")
-
-#00 data exploration for sensor data indicated that XYz
-
-
-
+#write.csv(sensor_v_ds_df, "data/bespoke_datasets/sensor_v_ds_df.csv")
 ```
