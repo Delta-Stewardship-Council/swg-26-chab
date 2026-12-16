@@ -1,0 +1,493 @@
+---
+title: "Sensor-to-sensor matching by time of pass"
+format: html
+---
+
+# Setup
+```{r}
+library(dplyr)
+library(lubridate)
+library(sf)
+library(purrr)
+library(tibble)
+library(chlorrectR)
+library(ggplot2)
+library(tidyr)
+library(mcr)
+library(lmerTest)
+library(glmmTMB)
+
+max_dist_m <- 1000   # max distance from station to mapping point (m)
+max_dt_min <- 30     # max time gap / half-width of averaging window (min)
+crs_m      <- 3310   # California Albers (metres) for distance calculations
+wb_tol_m   <- 75     # points this close to a waterbody (but outside it) are assigned to it
+```
+
+# Load data
+```{r}
+# parse_date_time() handles midnight rows saved without a time ("2013-02-26")
+cm_chl_for_comp <- read.csv("data/bespoke_datasets/cm_chl_for_comp.csv") %>%
+  mutate(
+    datetime = parse_date_time(datetime, orders = c("ymd HMS", "ymd")),
+    date     = as.Date(datetime)
+  ) %>%
+  filter(!is.na(datetime))
+
+# Station lookup: one row per station (first coordinates if they vary slightly)
+lu_sites <- cm_chl_for_comp %>%
+  distinct(station, latitude, longitude) %>%
+  group_by(station) %>%
+  slice(1) %>%
+  ungroup()
+```
+
+# Load SB data
+```{r}
+lu_dates <- as.Date(read.csv("data/bespoke_datasets/lu_sb_dates.csv")$x)
+
+sb_data <- bind_rows(
+  read.csv("data/01_processed/01_Delta_chl_pre2020_sciencebase.csv"),
+  read.csv("data/01_processed/01_Delta_chl_2020onward_sciencebase.csv")
+) %>%
+  mutate(
+    datetime = ymd_hms(datetime),
+    date     = as.Date(datetime)
+  ) %>%
+  filter(!is.na(datetime),
+         date %in% lu_dates,
+         date >= min(cm_chl_for_comp$date))   # no station data before this
+```
+
+# Nearest mapping point to each station, per day
+```{r}
+stations_sf <- lu_sites %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%   # WGS84 lat/lon
+  st_transform(crs_m)
+
+mapping_sf <- sb_data %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326, remove = FALSE) %>%
+  st_transform(crs_m)
+
+# one row per station per day: the nearest mapping point, with ALL of its
+# original columns prefixed "sb_"
+nearest_pass <- mapping_sf %>%
+  split(.$date) %>%
+  map_dfr(function(m) {
+    idx <- st_nearest_feature(stations_sf, m)   # nearest mapping point for each station
+    bind_cols(
+      tibble(
+        station = stations_sf$station,
+        dist_m  = as.numeric(st_distance(stations_sf, m[idx, ], by_element = TRUE))
+      ),
+      m[idx, ] %>%
+        st_drop_geometry() %>%
+        rename_with(~ paste0("sb_", .x))
+    )
+  }) %>%
+  filter(dist_m <= max_dist_m)
+
+# which stations were passed on which days
+count(nearest_pass, sb_date, name = "n_stations")
+```
+
+# Match each pass to station data nearest in time
+```{r}
+pass_windows <- nearest_pass %>%
+  transmute(
+    station, sb_date, sb_datetime,
+    from = sb_datetime - minutes(max_dt_min),
+    to   = sb_datetime + minutes(max_dt_min)
+  )
+
+# all station records within +/- max_dt_min of each pass, with ALL original
+# columns prefixed "cm_"
+cm_window <- cm_chl_for_comp %>%
+  semi_join(distinct(pass_windows, station, date = sb_date),
+            by = c("station", "date")) %>%           # only station-days needed
+  rename_with(~ paste0("cm_", .x)) %>%
+  mutate(station = cm_station) %>%                   # unprefixed join key
+  inner_join(pass_windows,
+             join_by(station, between(cm_datetime, from, to))) %>%
+  mutate(dt_min = abs(as.numeric(difftime(cm_datetime, sb_datetime, units = "mins"))))
+
+# the single station record nearest in time to each pass (all cm_ columns)
+cm_nearest <- cm_window %>%
+  group_by(station, sb_date) %>%
+  slice_min(dt_min, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(-from, -to, -sb_datetime) %>%
+  rename(dt_min_nearest = dt_min)
+
+# mean of station chlorophyll within the window
+cm_window_stats <- cm_window %>%
+  group_by(station, sb_date) %>%
+  summarise(
+    cm_fchl_ugl_window = mean(cm_fchl_ugl, na.rm = TRUE),
+    n_window           = sum(!is.na(cm_fchl_ugl)),
+    .groups = "drop"
+  )
+```
+
+# Combine
+```{r}
+s2s_matched <- nearest_pass %>%
+  left_join(cm_nearest,      by = c("station", "sb_date")) %>%
+  left_join(cm_window_stats, by = c("station", "sb_date")) %>%
+  left_join(rename(lu_sites, station_lat = latitude, station_lon = longitude),
+            by = "station") %>%
+  relocate(station, sb_date, sb_datetime, cm_datetime, dist_m, dt_min_nearest,
+           sb_chl_ugl, cm_fchl_ugl, cm_fchl_ugl_window) %>%
+  arrange(sb_date, sb_datetime)
+
+# passes with no station data in the time window
+filter(s2s_matched, is.na(cm_fchl_ugl))
+```
+
+# Waterbody check
+```{r}
+basemap <- st_read("data/shapefiles/WW_Delta.shp") %>%
+  st_make_valid() %>%
+  st_transform(crs_m)
+
+# assign each point to one waterbody: the one it falls in, otherwise the
+# nearest one within wb_tol_m (stations on banks/docks often sit just outside)
+assign_wb <- function(pts, polys = basemap, name_col = "HNAME", tol_m = wb_tol_m) {
+  stopifnot(name_col %in% names(polys))
+  polys   <- st_transform(polys, st_crs(pts))
+  nms     <- as.character(polys[[name_col]])
+
+  inside  <- st_intersects(pts, polys)
+  n_hits  <- lengths(inside)
+  first   <- vapply(inside, function(h) if (length(h)) h[1] else NA_integer_, integer(1))
+
+  nearest <- st_nearest_feature(pts, polys)
+  d_near  <- as.numeric(st_distance(pts, polys[nearest, ], by_element = TRUE))
+
+  tibble(
+    wb_name   = ifelse(n_hits >= 1, nms[first],
+                       ifelse(d_near <= tol_m, nms[nearest], NA_character_)),
+    wb_n_hits = n_hits,                                  # > 1 means overlapping polygons
+    wb_dist_m = ifelse(n_hits >= 1, 0, d_near)
+  )
+}
+
+# stations
+station_wb <- stations_sf %>%
+  { bind_cols(st_drop_geometry(.), assign_wb(.)) } %>%
+  select(station,
+         station_wb        = wb_name,
+         station_wb_dist_m = wb_dist_m,
+         station_wb_hits   = wb_n_hits)
+
+# mapping points
+map_pts <- s2s_matched %>%
+  st_as_sf(coords = c("sb_longitude", "sb_latitude"), crs = 4326, remove = FALSE) %>%
+  st_transform(crs_m)
+
+map_wb_tbl <- assign_wb(map_pts) %>%
+  select(map_wb        = wb_name,
+         map_wb_dist_m = wb_dist_m,
+         map_wb_hits   = wb_n_hits)
+
+# all pairs with waterbody info (new object, safe to rerun)
+s2s_wb <- s2s_matched %>%
+  bind_cols(map_wb_tbl) %>%
+  left_join(station_wb, by = "station") %>%
+  mutate(same_wb = !is.na(station_wb) & !is.na(map_wb) & station_wb == map_wb)
+
+# final pairs: same waterbody, with station data in the time window
+s2s_final <- s2s_wb %>%
+  filter(same_wb, !is.na(cm_fchl_ugl)) %>%
+  filter(dist_m < 500) # Remove lingering long-distance matches
+```
+
+# Create temp corr and fchl corr columns.
+```{r}
+s2s_tc <- s2s_final %>%
+  filter(!is.na(cm_temp_c)) %>%
+  mutate(cm_tempcorr_fchl = cm_fchl_ugl / (1 + (0.01 * (cm_temp_c - 25)))) %>% 
+    rename(sb_tempcorr_fchl = sb_chl_ugl) # These data are already temp corr'd 
+
+s2s_corr <- s2s_tc %>%
+  mutate(sb_corr_fchl = correct_fchl(fchl = sb_tempcorr_fchl, instr = "EXO2", skip_tcorr = TRUE)) %>%
+  mutate(
+    cm_corr_fchl = case_when(
+      cm_instrument == "6600" ~ correct_fchl(fchl = cm_tempcorr_fchl, instr = "6600",   skip_tcorr = TRUE),
+      cm_instrument == "EXO"  ~ correct_fchl(fchl = cm_tempcorr_fchl, instr = "EXO2", skip_tcorr = TRUE),
+      TRUE   ~ NA_real_
+    )
+  )
+
+```
+
+# Remove clutter
+```{r}
+rm(list = setdiff(ls(), "s2s_corr"))
+```
+
+# View comparison
+```{r}
+ggplot(s2s_corr, aes(x = log(sb_corr_fchl), y = log(cm_corr_fchl), colour = cm_group)) +
+  geom_point(alpha = 0.7, size = 2) +
+  geom_abline(slope = 1, intercept = 0) +
+  labs(x = "USGS mapping chlorophyll, corrected (µg/L)",
+       y = "Station chlorophyll, corrected (µg/L)",
+       colour = "Station group") +
+  theme_minimal()
+
+#only Temp corr
+ggplot(s2s_corr, aes(x = log(sb_tempcorr_fchl), y = log(cm_tempcorr_fchl), colour = cm_group)) +
+  geom_point(alpha = 0.7, size = 2) +
+  geom_abline(slope = 1, intercept = 0) +
+  labs(x = "USGS mapping chlorophyll, Temp corrected (µg/L)",
+       y = "Station chlorophyll, Temp corrected (µg/L)",
+       colour = "Station group") +
+  theme_minimal()
+```
+
+##Stats
+```{r}
+
+# measurements: short name = column in s2s_corr
+measures <- c(
+  sb_both = "sb_corr_fchl",       # mapping, temperature + instrument corrected (reference)
+  cm_raw  = "cm_fchl_ugl",        # station, raw
+  cm_temp = "cm_tempcorr_fchl",   # station, temperature corrected
+  cm_both = "cm_corr_fchl"        # station, temperature + instrument corrected
+)
+
+station_col  <- "cm_station"   # column in s2s_corr identifying the station
+max_ugl      <- 50             # sensor readings above this are unreliable
+equiv_margin <- 0.10           # +/- 10 % for the equivalence check
+```
+
+# Clean, paired data  (`pairs` chunk)
+
+```{r}
+#| label: pairs
+pw <- s2s_corr %>%
+  mutate(pair_id = row_number(),                          # numbered BEFORE filtering
+         cm_station = .data[[station_col]]) %>%
+  filter(cm_fchl_ugl      <= max_ugl,
+         sb_tempcorr_fchl <= max_ugl) %>%                 # values as reported
+  select(pair_id, cm_group, cm_station, all_of(measures)) %>%
+  pivot_longer(-c(pair_id, cm_group, cm_station),
+               names_to = "measure", values_to = "value") %>%
+  group_by(cm_group, pair_id) %>%
+  filter(all(!is.na(value) & value > 0)) %>%              # complete pairs only
+  ungroup() %>%
+  pivot_wider(names_from = measure, values_from = value)
+
+# network-level DWR ratio corrections (computed from the data)
+dwr_factors <- pw %>%
+  filter(cm_group %in% c("dwr_ncro", "dwr_rtm")) %>%
+  group_by(cm_group) %>%
+  summarise(factor = exp(mean(log(sb_both) - log(cm_both))))
+dwr_factors
+
+pw <- pw %>%
+  left_join(dwr_factors, by = "cm_group") %>%
+  mutate(cm_ratio = cm_both * coalesce(factor, 1)) %>%     # USGS: factor = 1
+  select(-factor)
+
+# pairs per group, and how many the 50 µg/L filter removed
+count(pw, cm_group)
+s2s_corr %>%
+  group_by(cm_group) %>%
+  summarise(n_total   = n(),
+            n_over_50 = sum(cm_fchl_ugl > max_ugl | sb_tempcorr_fchl > max_ugl, na.rm = TRUE))
+```
+
+# 1. Pairwise differences between measurements
+
+```{r}
+#| label: pairwise
+pairwise_tbl <- pw %>%
+  group_by(cm_group) %>%
+  group_modify(function(d, key) {
+    map_dfr(combn(names(measures), 2, simplify = FALSE), function(cmp) {
+      tt <- t.test(log(d[[cmp[1]]]), log(d[[cmp[2]]]), paired = TRUE)
+      tibble(comparison = paste(cmp[1], "vs", cmp[2]),
+             n          = nrow(d),
+             ratio      = exp(unname(tt$estimate)),
+             ratio_lo   = exp(tt$conf.int[1]),
+             ratio_hi   = exp(tt$conf.int[2]),
+             p          = tt$p.value)
+    }) %>%
+      mutate(p_holm = p.adjust(p, method = "holm"))
+  }) %>%
+  ungroup() %>%
+  mutate(significant = p_holm < 0.05,
+         equivalent  = ratio_lo > (1 - equiv_margin) & ratio_hi < 1 / (1 - equiv_margin),
+         result      = case_when(significant & !equivalent ~ "different",
+                                 equivalent                ~ "equivalent",
+                                 TRUE                      ~ "inconclusive"),
+         across(c(ratio, ratio_lo, ratio_hi), ~ round(.x, 3)))
+
+print(pairwise_tbl, n = Inf, width = Inf)
+```
+
+# 2. Agreement with fully corrected mapping  (`stages` chunk)
+
+```{r}
+#| label: stages
+stages <- tribble(
+  ~scenario,                                   ~sb,       ~cm,
+  "1 Full mapping vs raw station",             "sb_both", "cm_raw",
+  "2 Full mapping vs temp station",            "sb_both", "cm_temp",
+  "3 Full mapping vs full station",            "sb_both", "cm_both",
+  "4 Full mapping vs ratio-corrected station", "sb_both", "cm_ratio"
+)
+
+stage_long <- pmap_dfr(stages, function(scenario, sb, cm) {
+  pw %>%
+    transmute(pair_id, cm_group, cm_station, scenario,
+              sb_val = .data[[sb]], cm_val = .data[[cm]])
+}) %>%
+  mutate(log_diff = log(sb_val) - log(cm_val),     # mapping / station
+         ratio    = sb_val / cm_val,
+         gmean    = sqrt(sb_val * cm_val),
+         scenario = factor(scenario, levels = stages$scenario))
+
+# pair-level summary
+stage_summary <- stage_long %>%
+  group_by(scenario, cm_group) %>%
+  summarise(
+    n       = n(),
+    bias    = exp(mean(log_diff)),
+    bias_lo = exp(mean(log_diff) - qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
+    bias_hi = exp(mean(log_diff) + qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
+    sd_log  = sd(log_diff),
+    lower   = exp(mean(log_diff) - 1.96 * sd(log_diff)),
+    upper   = exp(mean(log_diff) + 1.96 * sd(log_diff)),
+    slope   = coef(lm(log_diff ~ log(gmean)))[2],
+    slope_p = summary(lm(log_diff ~ log(gmean)))$coefficients[2, 4],
+    .groups = "drop"
+  )
+
+# mixed-model bias (random intercept for station)
+mm_bias <- stage_long %>%
+  group_by(scenario, cm_group) %>%
+  group_modify(function(d, key) {
+    m  <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
+    ci <- confint(m, parm = "(Intercept)", method = "Wald")
+    tibble(bias_mm = exp(fixef(m)[1]), bias_mm_lo = exp(ci[1]), bias_mm_hi = exp(ci[2]))
+  }) %>%
+  ungroup()
+
+stage_summary <- stage_summary %>%
+  left_join(mm_bias, by = c("scenario", "cm_group")) %>%
+  arrange(cm_group, scenario)
+
+print(stage_summary, n = Inf, width = Inf)
+```
+
+# 3. Station-level checks (fully corrected station)
+
+```{r}
+#| label: station-checks
+full <- stage_long %>% filter(scenario == "3 Full mapping vs full station")
+
+# typical ratio at each station
+full %>%
+  group_by(cm_group, cm_station) %>%
+  summarise(n = n(), station_ratio = exp(median(log_diff)), .groups = "drop") %>%
+  arrange(cm_group, station_ratio)
+
+# share of variance due to station differences
+full %>%
+  group_by(cm_group) %>%
+  group_modify(function(d, key) {
+    m  <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
+    vc <- as.data.frame(VarCorr(m))
+    tibble(n_stations  = n_distinct(d$cm_station),
+           sd_station  = vc$sdcor[vc$grp == "cm_station"],
+           sd_residual = vc$sdcor[vc$grp == "Residual"],
+           pct_station = 100 * vc$vcov[vc$grp == "cm_station"] / sum(vc$vcov),
+           p_station   = ranova(m)$`Pr(>Chisq)`[2])
+  })
+```
+
+# 4. Effect of the station instrument correction (scenario 2 vs 3)
+
+```{r}
+#| label: change
+change_pairs <- stage_long %>%
+  filter(scenario %in% c("2 Full mapping vs temp station",
+                         "3 Full mapping vs full station")) %>%
+  mutate(abs_ld = abs(log_diff),
+         stage  = if_else(startsWith(as.character(scenario), "2"), "temp", "both")) %>%
+  select(pair_id, cm_group, cm_station, stage, abs_ld) %>%
+  pivot_wider(names_from = stage, values_from = abs_ld) %>%
+  mutate(change = both - temp)                      # negative = closer agreement
+
+change_pairs %>%
+  group_by(cm_group) %>%
+  summarise(n                 = n(),
+            median_change     = median(change),
+            pct_closer_median = round((1 - exp(median_change)) * 100, 1),
+            pct_improved      = round(mean(change < 0) * 100, 1))
+
+summary(s2s_corr$dt_min_nearest)
+```
+
+# 5. Bland–Altman plots by group
+
+```{r}
+#| label: plot
+#| fig-height: 9
+plot_stats <- stage_summary %>%
+  select(scenario, cm_group, bias, bias_mm, lower, upper) %>%
+  mutate(lower = bias_mm * (lower / bias),          # centre limits on mixed-model bias
+         upper = bias_mm * (upper / bias))
+
+ggplot(stage_long, aes(x = gmean, y = ratio)) +
+  geom_hline(yintercept = 1, colour = "grey40", linetype = "dotted") +
+  geom_point(alpha = 0.5, size = 1.2) +
+  geom_hline(data = plot_stats, aes(yintercept = bias_mm)) +
+  geom_hline(data = plot_stats, aes(yintercept = lower), linetype = "dashed") +
+  geom_hline(data = plot_stats, aes(yintercept = upper), linetype = "dashed") +
+  scale_x_log10() +
+  scale_y_log10() +
+  facet_grid(scenario ~ cm_group, labeller = labeller(scenario = label_wrap_gen(18))) +
+  labs(x = "Geometric mean of methods (µg/L)",
+       y = "Fully corrected mapping / Station (ratio)")
+```
+
+# 6. Compact Bland–Altman plot (groups as colour)
+
+```{r}
+#| label: plot-compact
+#| fig-height: 8
+#| fig-width: 10
+group_cols   <- c(dwr_ncro = "#E69F00", dwr_rtm = "#0072B2", usgs = "#009E73")  # Okabe–Ito
+group_labels <- c(dwr_ncro = "DWR NCRO", dwr_rtm = "DWR RTM", usgs = "USGS")
+
+scenario_labels <- c(
+  "1 Full mapping vs raw station"             = "Raw station",
+  "2 Full mapping vs temp station"            = "Temperature-corrected station",
+  "3 Full mapping vs full station"            = "Fully corrected station",
+  "4 Full mapping vs ratio-corrected station" = "Fully corrected + DWR ratio correction"
+)
+
+compact_long <- stage_long %>% arrange(desc(cm_group == "dwr_rtm"))   # RTM drawn first
+
+ggplot(compact_long, aes(x = gmean, y = ratio, colour = cm_group)) +
+  geom_hline(yintercept = 1, colour = "grey40", linetype = "dotted") +
+  geom_point(alpha = 0.4, size = 1.2) +
+  geom_hline(data = plot_stats, aes(yintercept = bias_mm, colour = cm_group),
+             linewidth = 0.8) +
+  geom_hline(data = plot_stats, aes(yintercept = lower, colour = cm_group),
+             linetype = "dashed", linewidth = 0.5) +
+  geom_hline(data = plot_stats, aes(yintercept = upper, colour = cm_group),
+             linetype = "dashed", linewidth = 0.5) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_colour_manual(values = group_cols, labels = group_labels) +
+  facet_wrap(~ scenario, nrow = 2, labeller = as_labeller(scenario_labels)) +
+  labs(x = "Geometric mean of methods (µg/L)",
+       y = "Fully corrected mapping / Station (ratio)",
+       colour = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
