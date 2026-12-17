@@ -127,6 +127,11 @@ chl_data <- chl_data %>% mutate(group = case_when(
 chl_data <- chl_data %>%
   arrange(date) %>%
   mutate(sample_id = row_number())
+
+#ds data only
+ds_data <- chl_data %>% filter(sample_type == "discrete")
+#write.csv(ds_data, "data/bespoke_datasets/all_chl_discretes")
+rm(ds_data)
 ```
 
 # create ds v sensor dataset
@@ -139,9 +144,7 @@ crs_m      <- 3310          # California Albers (metres)
 wb_tol_m   <- 75            # waterbody assignment tolerance (m)
 max_ugl    <- 50            # readings above this are unreliable
 
-# network-level DWR sensor factors from the sensor-to-sensor comparison.
 # Names must match sensor `group` values; if CEMP is the network called RTM
-
 
 usgs_labs     <- c("menlo", "nwql_cal", "nwql_cbl", "cawsc")
 excluded_labs <- c("ucd")
