@@ -1,0 +1,682 @@
+---
+title: "Discrete chla vs discrete chla"
+format: html
+Author: Emily Richardson
+---
+
+# 1. Setup
+
+```{r}
+#| label: setup
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(tibble)
+library(ggplot2)
+library(sf)
+
+ds_data <- read.csv("data/bespoke_datasets/all_chl_discretes")
+
+max_days  <- 5        # ± days
+max_dist  <- 1000      # m
+wb_file   <- "data/shapefiles/WW_Delta.shp"
+wb_name   <- "HNAME"
+wb_tol_m  <- 75       # points within this distance of a waterbody polygon are assigned to it
+crs_m     <- 3310     # California Albers (m)
+max_ugl   <- 50
+
+# lab order sets which lab is "a" in each pair (bryte first)
+lab_order <- c("bryte", "ucd", "menlo", "nwql_cbl", "cawsc")
+usgs_labs <- c("menlo", "nwql_cbl", "cawsc")
+```
+
+# 2. Clean
+
+Where a lab reports more than one value for the same station, date and location
+(e.g. the same water analyzed twice), the values are averaged so each sampling
+event counts once.
+
+```{r}
+#| label: clean
+ds <- ds_data %>%
+  select(-any_of("X")) %>%
+  mutate(date    = as.Date(date),
+         chl_ugl = suppressWarnings(as.numeric(chl_ugl))) %>%
+  filter(sample_type == "discrete", !is.na(chl_ugl), chl_ugl > 0, chl_ugl <= max_ugl,
+         !is.na(latitude), !is.na(longitude)) %>%
+  group_by(lab, group, station, date, latitude, longitude) %>%
+  summarise(chl_ugl   = mean(chl_ugl),
+            n_values  = n(),
+            sample_id = min(sample_id),
+            .groups   = "drop") %>%
+  mutate(lab_grp = case_when(lab %in% usgs_labs ~ "usgs", TRUE ~ lab))
+
+count(ds, lab_grp, lab)
+sum(ds$n_values > 1)                             # events with more than one value, averaged
+setdiff(unique(ds$lab), lab_order)               # should be empty; add any missing labs
+```
+
+
+# 3. Assign waterbody
+
+```{r}
+#| label: waterbody
+basemap <- st_read(wb_file, quiet = TRUE) %>% st_make_valid() %>% st_transform(crs_m)
+
+pts <- st_as_sf(ds, coords = c("longitude", "latitude"), crs = 4326, remove = FALSE) %>%
+  st_transform(crs_m)
+
+nms     <- as.character(basemap[[wb_name]])
+inside  <- st_intersects(pts, basemap)
+first   <- vapply(inside, function(h) if (length(h)) h[1] else NA_integer_, integer(1))
+nearest <- st_nearest_feature(pts, basemap)
+d_near  <- as.numeric(st_distance(pts, basemap[nearest, ], by_element = TRUE))
+
+xy <- st_coordinates(pts)
+
+ds <- ds %>%
+  mutate(wb_nearest = nms[nearest],                 # nearest polygon, however far
+         wb_dist_m  = ifelse(!is.na(first), 0, round(d_near)),
+         waterbody  = ifelse(!is.na(first), nms[first],
+                             ifelse(d_near <= wb_tol_m, nms[nearest], NA_character_)),
+         x_m = xy[, 1], y_m = xy[, 2])
+
+sum(is.na(ds$waterbody))   # samples outside the strict tolerance
+```
+
+## 3b. Samples with no waterbody
+
+These points fall more than `wb_tol_m` from any polygon, usually because the
+polygon layer misses a small channel or the coordinates sit on the bank. Check
+how far they are from the nearest polygon before deciding on a wider tolerance.
+
+```{r}
+#| label: wb-missing
+ds %>%
+  filter(is.na(waterbody)) %>%
+  mutate(dist_band = cut(wb_dist_m, c(75, 150, 300, 500, 1000, Inf))) %>%
+  count(lab, dist_band) %>%
+  pivot_wider(names_from = dist_band, values_from = n, values_fill = 0)
+
+ds %>%
+  filter(is.na(waterbody)) %>%
+  group_by(lab, station, wb_nearest) %>%
+  summarise(n = n(), dist_m = median(wb_dist_m), .groups = "drop") %>%
+  arrange(desc(n))
+```
+
+Samples within `wb_tol_far` of a polygon take that polygon's name for matching
+(`wb_match`). They are flagged so pairs using them can be reported separately.
+
+```{r}
+#| label: wb-relaxed
+wb_tol_far <- 500     # m; set after reviewing the table above (Inf = always use nearest)
+
+ds <- ds %>%
+  mutate(wb_match  = ifelse(!is.na(waterbody), waterbody,
+                            ifelse(wb_dist_m <= wb_tol_far, wb_nearest, NA_character_)),
+         wb_relaxed = is.na(waterbody) & !is.na(wb_match))
+
+count(ds, assigned = case_when(!is.na(waterbody) ~ "strict",
+                               wb_relaxed        ~ "relaxed (nearest polygon)",
+                               TRUE              ~ "none"))
+```
+
+# 4. Candidate pairs
+
+All pairs from different labs within ±5 days and 500 m are found first. The
+waterbody rule is then applied as a flag (`wb_ok`), so excluded pairs can be
+reviewed in section 4b. Waterbody names that are connected and should count as
+the same can be added to `wb_equiv` after review.
+
+```{r}
+#| label: candidates
+# waterbody names to treat as the same (fill in after the section 4b review)
+wb_equiv <- tibble(wb1 = character(), wb2 = character())
+# example:
+# wb_equiv <- tribble(~wb1, ~wb2,
+#                     "SAN JOAQUIN RIVER", "STOCKTON DEEP WATER SHIP CHANNEL")
+
+# site-pair decisions from the map review (section 4b)
+# decision: "match" = connected water, pair them; "no_match" = do not pair them
+# the two sites can be given in either order;
+# a site is the station name, or "lat, lon" where the station is blank
+wb_overrides <- tribble(
+  ~a_site, ~b_site, ~decision, ~note,
+   "13", "D41", "match",    "same channel, polygon gap",
+   "6",   "19-39-SBM-02 Shoal", "match", "same channel, polygon gap",
+    "22-41-SBB-02 Channel Surface",   "5", "match", "same channel, polygon gap",
+    "USGS-11312672",   "Victoria Canal near Byron", "match", "same channel, polygon gap",
+    "USGS-113113002",   "Turner Cut near Holt, CA", "match", "same channel, polygon gap",
+    "USGS-11312685",   "Middle River near Holt", "match", "same channel, polygon gap",
+    "Bethel Island near Piper Slough",   "38.0375, -121.6178", "n0_match", "variable chla in this area",
+    "Frank's Tract Mid Track - D19A",   "38.1751, -121.6572", "match", "same channel, polygon gap",
+    "38.1908, -121.6393",   "Steamboat Slough", "match", "same channel, polygon gap",
+    "38.2429, -121.6835",   "20-53-CSS-03 Shoal", "match", "same channel, polygon gap",
+    "21-44-CSS-03 Shoal",   "USGS-11455315", "match", "same channel, polygon gap",
+    "USGS-11455142",   "20-42-LSC-02 Shoal", "match", "same channel, polygon gap",
+    "Yolo Bypass Toe Drain Below Lisbon Weir",   "USGS-11455095", "no_match", "different channels, paralell") %>% mutate(across(everything(), as.character),
+             pair_key = paste(pmin(a_site, b_site), pmax(a_site, b_site), sep = " | "))
+
+same_wb <- function(x, y) {
+  key <- paste(pmin(x, y), pmax(x, y), sep = "|")
+  eq  <- paste(pmin(wb_equiv$wb1, wb_equiv$wb2), pmax(wb_equiv$wb1, wb_equiv$wb2), sep = "|")
+  !is.na(x) & !is.na(y) & (x == y | key %in% eq)
+}
+
+# site label: station name, or coordinates where the station is blank
+ds <- ds %>%
+  mutate(site = coalesce(na_if(trimws(station), ""),
+                         sprintf("%.4f, %.4f", latitude, longitude)))
+
+a <- ds %>% rename_with(~ paste0("a_", .x)) %>%
+  mutate(a_lo = a_date - max_days, a_hi = a_date + max_days)
+b <- ds %>% rename_with(~ paste0("b_", .x))
+
+cand_all <- inner_join(a, b,
+                       by = join_by(a_lo <= b_date, a_hi >= b_date),
+                       relationship = "many-to-many") %>%
+  filter(match(a_lab, lab_order) < match(b_lab, lab_order)) %>%     # different labs, one direction
+  mutate(dist_m  = sqrt((a_x_m - b_x_m)^2 + (a_y_m - b_y_m)^2),
+         dt_days = abs(as.numeric(b_date - a_date))) %>%
+  filter(dist_m <= max_dist) %>%
+  mutate(wb_auto    = same_wb(a_wb_match, b_wb_match),     # automatic waterbody rule
+         wb_relaxed = a_wb_relaxed | b_wb_relaxed) %>%      # TRUE if either side used the nearest polygon
+  select(-a_lo, -a_hi) %>%
+  # manual decisions from the map review (section 4b) override the automatic rule
+  mutate(pair_key = paste(pmin(a_site, b_site), pmax(a_site, b_site), sep = " | ")) %>%
+  left_join(select(wb_overrides, pair_key, decision), by = "pair_key") %>%
+  mutate(wb_ok = case_when(decision == "match"    ~ TRUE,
+                           decision == "no_match" ~ FALSE,
+                           TRUE                   ~ wb_auto),
+         wb_source = case_when(!is.na(decision) ~ "manual",
+                               wb_relaxed       ~ "auto (relaxed)",
+                               TRUE             ~ "auto"))
+
+count(cand_all, wb_source, wb_ok)
+
+# overrides that matched no candidate pair (typo, or sites never within 5 days / 500 m)
+wb_overrides %>% filter(!pair_key %in% cand_all$pair_key)
+
+count(cand_all, a_lab, b_lab, wb_ok) %>%
+  pivot_wider(names_from = wb_ok, values_from = n, values_fill = 0,
+              names_prefix = "same_wb_")
+
+cand <- cand_all %>% filter(wb_ok) %>% mutate(waterbody = a_wb_match)
+nrow(cand)
+count(cand, a_lab, b_lab, wb_relaxed)
+```
+
+# 4b. Review pairs excluded by the waterbody rule
+
+Candidate pairs (±5 days, 500 m, different labs) whose waterbody names differ.
+Use the map to judge whether the two points are in connected water. Add any
+connected name pairs to `wb_equiv` in section 4 and re-run.
+
+To record a decision, find the site pair in the table below (or hover a line
+on the map), then add a row to `wb_overrides` in section 4 with `"match"` or
+`"no_match"` and a short note, and re-run. Decisions apply to every pair between
+those two sites. The notes stay in the notebook as the record of each call.
+
+```{r}
+#| label: wb-station-pairs
+# one row per site pair: use this to fill in wb_overrides
+station_pairs <- cand_all %>%
+  filter(a_lab_grp %in% c("bryte", "ucd") | !wb_auto) %>%
+  group_by(a_lab, b_lab, a_site, b_site) %>%
+  summarise(n_pairs    = n(),
+            dist_m     = round(median(dist_m)),
+            a_wb       = first(a_wb_match),
+            b_wb       = first(b_wb_match),
+            a_wb_dist  = first(a_wb_dist_m),
+            b_wb_dist  = first(b_wb_dist_m),
+            auto       = if_else(first(wb_auto), "match", "no_match"),
+            decision   = first(decision),
+            .groups = "drop") %>%
+  arrange(a_lab, b_lab, auto, dist_m)
+station_pairs
+
+# copy-ready rows for wb_overrides (auto result pre-filled; edit before pasting)
+station_pairs %>%
+  filter(is.na(decision)) %>%
+  transmute(row = sprintf('  "%s", "%s", "%s", "",', a_site, b_site, auto)) %>%
+  pull(row) %>%
+  cat(sep = "\n")
+```
+
+```{r}
+#| label: wb-review-tables
+wb_excluded <- cand_all %>% filter(!wb_ok)
+
+count(wb_excluded, a_lab, b_lab)
+
+# which waterbody name combinations are involved
+wb_excluded %>%
+  count(a_wb_match, b_wb_match, sort = TRUE)
+
+# every excluded pair (wb_match is NA where no polygon lies within wb_tol_far)
+wb_excluded %>%
+  transmute(a_lab, b_lab, a_station, b_station, a_date, b_date, dt_days,
+            dist_m = round(dist_m), a_wb_match, b_wb_match,
+            a_wb_dist_m, b_wb_dist_m, a_chl = a_chl_ugl, b_chl = b_chl_ugl) %>%
+  arrange(a_lab, b_lab, dist_m)
+```
+
+```{r}
+#| label: wb-review-map
+#| fig-height: 8
+library(leaflet)
+
+show_only_undecided <- FALSE   # TRUE: show only pairs still excluded by the automatic rule
+
+status_levels <- c("Undecided: excluded by rule", "Auto: kept",
+                   "Manual: match", "Manual: no match")
+status_cols   <- c("#ff7f00", "#ffff33", "#00bfff", "#ff00ff")
+
+# one row per site pair
+site_pairs_map <- cand_all %>%
+  filter(!wb_auto | a_lab_grp %in% c("bryte", "ucd") | wb_source == "manual") %>%
+  group_by(pair_key) %>%
+  summarise(a_site = first(a_site), b_site = first(b_site),
+            a_lab  = first(a_lab),  b_lab  = first(b_lab),
+            a_lon  = first(a_longitude), a_lat = first(a_latitude),
+            b_lon  = first(b_longitude), b_lat = first(b_latitude),
+            a_x = first(a_x_m), a_y = first(a_y_m), b_x = first(b_x_m), b_y = first(b_y_m),
+            a_wb   = first(a_wb_match), b_wb = first(b_wb_match),
+            n_pairs = n(), dist_m = round(median(dist_m)),
+            wb_ok  = first(wb_ok), manual = any(wb_source == "manual"),
+            .groups = "drop") %>%
+  mutate(status = factor(case_when(manual &  wb_ok ~ status_levels[3],
+                                   manual & !wb_ok ~ status_levels[4],
+                                   wb_ok           ~ status_levels[2],
+                                   TRUE            ~ status_levels[1]), status_levels),
+         mid_lon = (a_lon + b_lon) / 2,
+         mid_lat = (a_lat + b_lat) / 2,
+         label   = sprintf("%s \u2194 %s | %s", a_site, b_site, status),
+         popup   = sprintf(paste0(
+           "<b>%s</b> (%s)<br>waterbody: %s<br><br>",
+           "<b>%s</b> (%s)<br>waterbody: %s<br><br>",
+           "%d sample pairs, %d m apart<br>Status: %s<br><br>",
+           "Copy into wb_overrides:<br><code>\"%s\", \"%s\", \"match\", \"\",</code>"),
+           a_site, a_lab, coalesce(a_wb, "none"),
+           b_site, b_lab, coalesce(b_wb, "none"),
+           n_pairs, as.integer(dist_m), status, a_site, b_site))
+
+if (show_only_undecided) site_pairs_map <- filter(site_pairs_map, status == status_levels[1])
+
+count(site_pairs_map, status)
+
+# lines between the two sites of each pair
+pair_lines <- st_sf(
+  select(site_pairs_map, status, label),
+  geometry = st_sfc(lapply(seq_len(nrow(site_pairs_map)), function(i)
+    st_linestring(rbind(c(site_pairs_map$a_lon[i], site_pairs_map$a_lat[i]),
+                        c(site_pairs_map$b_lon[i], site_pairs_map$b_lat[i])))), crs = 4326))
+
+# the sites themselves
+sites_map <- bind_rows(
+  transmute(site_pairs_map, site = a_site, lab = a_lab, lon = a_lon, lat = a_lat),
+  transmute(site_pairs_map, site = b_site, lab = b_lab, lon = b_lon, lat = b_lat)) %>%
+  distinct(site, lab, .keep_all = TRUE)
+
+# waterbody polygons around the pairs
+bb <- st_bbox(c(xmin = min(c(site_pairs_map$a_x, site_pairs_map$b_x)) - 3000,
+                xmax = max(c(site_pairs_map$a_x, site_pairs_map$b_x)) + 3000,
+                ymin = min(c(site_pairs_map$a_y, site_pairs_map$b_y)) - 3000,
+                ymax = max(c(site_pairs_map$a_y, site_pairs_map$b_y)) + 3000),
+              crs = st_crs(crs_m))
+wb_poly <- suppressWarnings(st_crop(basemap, bb)) %>% st_transform(4326)
+wb_poly$wb <- as.character(wb_poly[[wb_name]])
+
+pal_status <- colorFactor(status_cols, levels = status_levels)
+pal_wb     <- colorFactor("Set3", wb_poly$wb)
+
+leaflet() %>%
+  addProviderTiles("Esri.WorldImagery", group = "Imagery") %>%
+  addProviderTiles("OpenStreetMap",     group = "Streets") %>%
+  addPolygons(data = wb_poly, fillColor = ~pal_wb(wb), fillOpacity = 0.25,
+              color = "white", weight = 0.6, label = ~wb, group = "Waterbodies") %>%
+  addPolylines(data = pair_lines, color = ~pal_status(status), weight = 4, opacity = 1,
+               label = ~label, group = "Pairs") %>%
+  addCircleMarkers(data = sites_map, lng = ~lon, lat = ~lat, radius = 3,
+                   color = "white", weight = 1, fillColor = "black", fillOpacity = 1,
+                   label = ~sprintf("%s (%s)", site, lab), group = "Sites") %>%
+  addCircleMarkers(data = site_pairs_map, lng = ~mid_lon, lat = ~mid_lat, radius = 7,
+                   color = "black", weight = 1, fillColor = ~pal_status(status), fillOpacity = 1,
+                   label = ~label, popup = ~popup, group = "Pairs") %>%
+  addLegend("bottomright", colors = status_cols, labels = status_levels,
+            title = "Site pairs", opacity = 1) %>%
+  addLayersControl(baseGroups = c("Imagery", "Streets"),
+                   overlayGroups = c("Waterbodies", "Pairs", "Sites"),
+                   options = layersControlOptions(collapsed = FALSE))
+```
+
+# 5. One-to-one matching
+
+For each lab combination, each sample is paired once: closest in time, then
+closest in distance. Pairs are chosen greedily, so a sample already used is not reused.
+
+```{r}
+#| label: match
+greedy_match <- function(d) {
+  d <- arrange(d, dt_days, dist_m)
+  used_a <- used_b <- character(0)
+  keep <- logical(nrow(d))
+  for (i in seq_len(nrow(d))) {
+    ka <- as.character(d$a_sample_id[i]); kb <- as.character(d$b_sample_id[i])
+    if (!(ka %in% used_a) && !(kb %in% used_b)) {
+      keep[i] <- TRUE
+      used_a <- c(used_a, ka); used_b <- c(used_b, kb)
+    }
+  }
+  d[keep, ]
+}
+
+ds_pairs <- cand %>%
+  group_by(a_lab, b_lab) %>%
+  group_modify(~ greedy_match(.x)) %>%
+  ungroup() %>%
+  mutate(pair_type = paste(a_lab_grp, b_lab_grp, sep = "_vs_"),
+         log_diff  = log(a_chl_ugl) - log(b_chl_ugl),           # a / b
+         gmean     = sqrt(a_chl_ugl * b_chl_ugl))
+
+# summary
+ds_pairs %>%
+  group_by(pair_type, a_lab, b_lab) %>%
+  summarise(n = n(),
+            same_day   = sum(dt_days == 0),
+            median_dt  = median(dt_days),
+            median_m   = round(median(dist_m)),
+            gmean_q10  = round(quantile(gmean, 0.1), 2),
+            gmean_q90  = round(quantile(gmean, 0.9), 2),
+            first_year = min(format(a_date, "%Y")),
+            last_year  = max(format(a_date, "%Y")),
+            .groups = "drop")
+
+write.csv(ds_pairs, "data/bespoke_datasets/ds_pairs_5d_500m.csv", row.names = FALSE)
+```
+
+# 6. Quick checks
+
+```{r}
+#| label: checks
+# no sample reused within a pair type (both should be 0)
+ds_pairs %>% count(pair_type, a_lab, a_sample_id) %>% filter(n > 1) %>% nrow()
+ds_pairs %>% count(pair_type, b_lab, b_sample_id) %>% filter(n > 1) %>% nrow()
+
+# time gap distribution by pair type
+ds_pairs %>% count(pair_type, dt_days) %>%
+  arrange(dt_days) %>%
+  pivot_wider(names_from = dt_days, values_from = n, values_fill = 0)
+```
+
+# 7. Lab comparisons
+
+Every lab is compared with USGS on the same terms; no lab is excluded in
+advance. `log_diff = log(a) − log(b)`, so ratios are a / b (Bryte / USGS,
+UCD / USGS, Menlo / NWQL). Menlo vs NWQL same-day pairs at one site are splits
+of the same water: their agreement is the benchmark for what two labs achieve
+on identical water.
+
+A lab has a **clear relationship** with the USGS data when (1) its values track
+USGS values (strong correlation on the log scale), and (2) its scatter around
+a constant ratio is not far beyond what the time and distance between paired
+samples can explain. A constant offset alone is correctable and is not a reason
+to exclude.
+
+```{r}
+#| label: compare-setup
+options(tibble.print_max = Inf, tibble.width = Inf)
+library(lme4)
+
+# Menlo vs NWQL is the "same water" benchmark: keep same-day pairs at one site only
+cmp <- ds_pairs %>%
+  filter(!(pair_type == "usgs_vs_usgs" & (dt_days > 0 | dist_m > 50))) %>%
+  mutate(comparison = case_when(pair_type == "bryte_vs_usgs" ~ "Bryte / USGS",
+                                pair_type == "ucd_vs_usgs"   ~ "UCD / USGS",
+                                pair_type == "usgs_vs_usgs"  ~ "Menlo / NWQL"),
+         comparison = factor(comparison, c("Bryte / USGS", "UCD / USGS", "Menlo / NWQL")))
+
+lab_stats <- function(d) {
+  ld <- d$log_diff
+  if (length(ld) < 3) return(tibble(n = length(ld)))
+  tt <- t.test(ld)
+  wx <- suppressWarnings(wilcox.test(ld, conf.int = TRUE))
+  rr <- cor.test(log(d$a_chl_ugl), log(d$b_chl_ugl))
+  tibble(n          = length(ld),
+         ratio      = exp(mean(ld)),
+         lo         = exp(tt$conf.int[1]),
+         hi         = exp(tt$conf.int[2]),
+         p_t        = tt$p.value,
+         ratio_hl   = exp(wx$estimate),                      # Hodges-Lehmann (robust)
+         r_log      = unname(rr$estimate),                   # correlation of log values
+         p_r        = rr$p.value,
+         sd_log     = sd(ld),
+         loa_lo     = exp(mean(ld) - 1.96 * sd(ld)),
+         loa_hi     = exp(mean(ld) + 1.96 * sd(ld)),
+         prop_slope = if (length(ld) >= 5) coef(lm(ld ~ log(d$gmean)))[2] else NA_real_,
+         prop_p     = if (length(ld) >= 5) summary(lm(ld ~ log(d$gmean)))$coefficients[2, 4] else NA_real_)
+}
+
+round_stats <- function(x) {
+  x %>% mutate(across(any_of(c("ratio", "lo", "hi", "ratio_hl", "r_log", "sd_log",
+                               "loa_lo", "loa_hi", "prop_slope")), ~ round(.x, 2)),
+               across(any_of(c("p_t", "p_r", "prop_p")), ~ signif(.x, 2)))
+}
+```
+
+
+## 7.1 Summary for all comparisons
+
+```{r}
+#| label: compare-main
+# how many samples of each lab found a partner
+ds %>%
+  count(lab_grp, name = "samples") %>%
+  left_join(bind_rows(ds_pairs %>% distinct(lab_grp = a_lab_grp, id = a_sample_id),
+                      ds_pairs %>% distinct(lab_grp = b_lab_grp, id = b_sample_id)) %>%
+              distinct() %>% count(lab_grp, name = "paired"),
+            by = "lab_grp") %>%
+  mutate(share_paired = scales::percent(paired / samples, accuracy = 0.1))
+
+cmp %>%
+  group_by(comparison) %>%
+  group_modify(~ lab_stats(.x)) %>%
+  ungroup() %>%
+  round_stats()
+```
+
+## 7.2 Each comparison in detail
+
+The same checks for each lab: every pair, whether disagreement grows with the
+time or distance between samples, subsets, leave-one-out, and repeated sites.
+
+```{r}
+#| label: detail-fns
+detail_pairs <- function(d) {
+  d %>% arrange(a_date) %>%
+    transmute(pair = row_number(), a_site, b_site, b_lab, a_date, b_date, dt_days,
+              dist_m = round(dist_m), wb_source, a = a_chl_ugl, b = b_chl_ugl,
+              ratio = round(exp(log_diff), 2))
+}
+
+detail_gap <- function(d) {
+  fit <- function(f, what) {
+    co <- summary(lm(f, data = d))$coefficients[2, ]
+    tibble(model = what, slope = round(co[1], 3), p = signif(co[4], 2))
+  }
+  bind_rows(fit(abs(log_diff) ~ dt_days, "scatter vs days apart"),
+            fit(log_diff ~ dt_days,      "bias vs days apart"),
+            fit(abs(log_diff) ~ dist_m,  "scatter vs distance (m)"),
+            fit(log_diff ~ dist_m,       "bias vs distance (m)"))
+}
+
+detail_subsets <- function(d) {
+  bind_rows(
+    lab_stats(d)                                   %>% mutate(subset = "all"),
+    lab_stats(filter(d, dt_days <= 2))             %>% mutate(subset = "<= 2 days apart"),
+    lab_stats(filter(d, dist_m <= 500))            %>% mutate(subset = "<= 500 m apart"),
+    lab_stats(filter(d, wb_source != "manual"))    %>% mutate(subset = "automatic waterbody matches only")
+  ) %>%
+    select(subset, any_of(c("n", "ratio", "lo", "hi", "r_log", "sd_log"))) %>%
+    round_stats()
+}
+
+detail_loo <- function(d) {
+  d <- arrange(d, a_date) %>% mutate(pair = row_number())
+  d %>%
+    transmute(pair_dropped = pair, a_site, a_date,
+              pair_ratio    = round(exp(log_diff), 2),
+              ratio_without = round(map_dbl(pair, ~ exp(mean(d$log_diff[-.x]))), 2)) %>%
+    arrange(ratio_without)
+}
+
+detail_site <- function(d) {
+  if (n_distinct(d$a_site) < 3) return(tibble(note = "fewer than 3 sites: model not fitted"))
+  if (n_distinct(d$a_site) == nrow(d))
+    return(tibble(note = "each site appears once: no repeated sites, model not needed"))
+  m  <- suppressMessages(lmer(log_diff ~ 1 + (1 | a_site), data = d))
+  ci <- confint(m, parm = "(Intercept)", method = "Wald")
+  tibble(sites = n_distinct(d$a_site), ratio = exp(fixef(m)), lo = exp(ci[1]), hi = exp(ci[2]),
+         site_sd = round(as.data.frame(VarCorr(m))$sdcor[1], 2)) %>%
+    round_stats()
+}
+```
+
+### Bryte / USGS
+
+```{r}
+#| label: detail-bryte
+d_bryte <- filter(cmp, comparison == "Bryte / USGS")
+detail_pairs(d_bryte)
+detail_gap(d_bryte)
+detail_subsets(d_bryte)
+detail_loo(d_bryte)
+detail_site(d_bryte)
+```
+
+### UCD / USGS
+
+```{r}
+#| label: detail-ucd
+d_ucd <- filter(cmp, comparison == "UCD / USGS")
+detail_pairs(d_ucd)
+detail_gap(d_ucd)
+detail_subsets(d_ucd)
+detail_loo(d_ucd)
+detail_site(d_ucd)
+
+# by USGS partner lab (Menlo pairs are mostly SF Bay channel stations)
+d_ucd %>% group_by(b_lab) %>% group_modify(~ lab_stats(.x)) %>% ungroup() %>%
+  select(b_lab, n, ratio, lo, hi, r_log, sd_log) %>% round_stats()
+```
+
+## 7.3 Scatter compared with the same-water benchmark
+
+```{r}
+#| label: precision
+bench <- filter(cmp, comparison == "Menlo / NWQL")
+
+cmp %>%
+  filter(comparison != "Menlo / NWQL") %>%
+  group_by(comparison) %>%
+  group_modify(function(d, key) {
+    vt <- var.test(d$log_diff, bench$log_diff)
+    tibble(n = nrow(d), sd_log = sd(d$log_diff), bench_sd_log = sd(bench$log_diff),
+           variance_ratio = unname(vt$estimate),
+           vr_lo = vt$conf.int[1], vr_hi = vt$conf.int[2], p = vt$p.value)
+  }) %>%
+  ungroup() %>%
+  mutate(across(c(sd_log, bench_sd_log, variance_ratio, vr_lo, vr_hi), ~ round(.x, 2)),
+         p = signif(p, 2),
+         typical_disagreement = paste0("x/÷ ", round(exp(sd_log), 2)))
+```
+
+
+## 7.4 Relationship with USGS values
+
+Each point is a pair; the dashed line is 1:1 and the solid line a fitted
+log-log regression. A clear relationship shows as points following a line.
+
+```{r}
+#| label: scatter-plot
+#| fig-width: 12
+#| fig-height: 4.8
+sc_lab <- cmp %>%
+  group_by(comparison) %>%
+  summarise(n = n(), r = cor(log(a_chl_ugl), log(b_chl_ugl)), .groups = "drop") %>%
+  arrange(comparison) %>%
+  mutate(panel = sprintf("%s\nn = %d · r (log) = %.2f", comparison, n, r),
+         panel = factor(panel, panel))                  # keep Bryte, UCD, Menlo/NWQL order
+sc <- cmp %>%
+  left_join(select(sc_lab, comparison, panel), by = "comparison") %>%
+  mutate(partner = recode(b_lab, menlo = "Menlo", nwql_cbl = "NWQL"))
+
+ggplot(sc, aes(b_chl_ugl, a_chl_ugl)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_smooth(method = "lm", formula = y ~ x, se = TRUE, colour = "firebrick") +
+  geom_point(aes(colour = dt_days, shape = partner), size = 2.4, alpha = 0.85) +
+  scale_colour_viridis_c(name = "Days apart", end = 0.85, breaks = 0:5) +
+  scale_shape_manual(name = "Paired with", values = c(Menlo = 17, NWQL = 16)) +
+  scale_x_log10() + scale_y_log10() +
+  facet_wrap(~ panel) +
+  labs(x = "USGS reference (µg/L)",
+       y = "Compared lab (µg/L)",
+       title = "Paired discrete chlorophyll: compared lab vs USGS reference",
+       subtitle = "Dashed line: 1:1. Red line: log-log regression with 95% band. In the Menlo / NWQL panel, Menlo is compared with NWQL.") +
+  theme_bw() + theme(legend.position = "bottom")
+```
+
+## 7.5 Bland–Altman plots
+
+Each panel shows the ratio of the two labs for every pair against the pair's
+geometric mean concentration (log scales). The solid line is the mean ratio
+(bias); dashed lines are the 95% limits of agreement; the dotted line is perfect
+agreement. Menlo vs NWQL (independent programs at the same site on the same
+day) shows how closely two programs agree when time and location are matched.
+
+```{r}
+#| label: ba-plot
+#| fig-width: 12
+#| fig-height: 4.8
+ba_lines <- cmp %>%
+  group_by(comparison) %>%
+  summarise(n    = n(),
+            bias = mean(log_diff),
+            lo   = bias - 1.96 * sd(log_diff),
+            hi   = bias + 1.96 * sd(log_diff),
+            .groups = "drop") %>%
+  mutate(panel = sprintf("%s\nn = %d · ratio %.2f · limits %.2f–%.2f",
+                         comparison, n, exp(bias), exp(lo), exp(hi)),
+         panel = factor(panel, panel))
+
+ba <- cmp %>% left_join(select(ba_lines, comparison, panel), by = "comparison") %>%
+  mutate(partner = recode(b_lab, menlo = "Menlo", nwql_cbl = "NWQL"))
+
+ggplot(ba, aes(gmean, exp(log_diff))) +
+  geom_hline(yintercept = 1, linetype = "dotted", colour = "grey40") +
+  geom_hline(data = ba_lines, aes(yintercept = exp(bias)), colour = "firebrick", linewidth = 0.8) +
+  geom_hline(data = ba_lines, aes(yintercept = exp(lo)), colour = "firebrick", linetype = "dashed") +
+  geom_hline(data = ba_lines, aes(yintercept = exp(hi)), colour = "firebrick", linetype = "dashed") +
+  geom_point(aes(colour = dt_days, shape = partner), size = 2.4, alpha = 0.85) +
+  scale_colour_viridis_c(name = "Days apart", end = 0.85, breaks = 0:5) +
+  scale_shape_manual(name = "Paired with", values = c(Menlo = 17, NWQL = 16)) +
+  scale_x_log10() +
+  scale_y_log10(breaks = c(0.1, 0.2, 0.5, 1, 2, 5)) +
+  facet_wrap(~ panel) +
+  labs(x = "Geometric mean of the two labs (µg/L)",
+       y = "Ratio between labs",
+       title = "Lab agreement on paired discrete chlorophyll samples",
+       subtitle = sprintf("Pairs within ±%d days and %d m in the same waterbody", max_days, max_dist)) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## 7.6 Route A value for the Bryte correction analysis
+
+```{r}
+#| label: route-a-out
+ra <- lab_stats(d_bryte)
+cat(sprintf('route_a <- tibble(route = "A: direct discrete pairs", n = %d,\n                  ratio = %.2f, lo = %.2f, hi = %.2f)\n',
+            ra$n, ra$ratio, ra$lo, ra$hi))
+```

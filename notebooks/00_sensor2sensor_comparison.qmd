@@ -1,6 +1,7 @@
 ---
 title: "Sensor-to-sensor matching by time of pass"
 format: html
+Author: Emily Richardson
 ---
 
 # Setup
@@ -201,59 +202,70 @@ s2s_final <- s2s_wb %>%
   filter(dist_m < 500) # Remove lingering long-distance matches
 ```
 
-# Create temp corr and fchl corr columns.
+# Create temp corr and fchl corr columns
 ```{r}
 s2s_tc <- s2s_final %>%
-  filter(!is.na(cm_temp_c)) %>%
-  mutate(cm_tempcorr_fchl = cm_fchl_ugl / (1 + (0.01 * (cm_temp_c - 25)))) %>% 
-    rename(sb_tempcorr_fchl = sb_chl_ugl) # These data are already temp corr'd 
+  filter(!is.na(cm_temp_c),
+         sb_sample_type == "EXO") %>%
+  mutate(cm_tempcorr_fchl = cm_fchl_ugl / (1 + (0.01 * (cm_temp_c - 25)))) %>%
+  rename(sb_tempcorr_fchl = sb_chl_ugl) # These data are already temp corr'd
 
 s2s_corr <- s2s_tc %>%
   mutate(sb_corr_fchl = correct_fchl(fchl = sb_tempcorr_fchl, instr = "EXO2", skip_tcorr = TRUE)) %>%
   mutate(
     cm_corr_fchl = case_when(
-      cm_instrument == "6600" ~ correct_fchl(fchl = cm_tempcorr_fchl, instr = "6600",   skip_tcorr = TRUE),
+      cm_instrument == "6600" ~ correct_fchl(fchl = cm_tempcorr_fchl, instr = "6600", skip_tcorr = TRUE),
       cm_instrument == "EXO"  ~ correct_fchl(fchl = cm_tempcorr_fchl, instr = "EXO2", skip_tcorr = TRUE),
-      TRUE   ~ NA_real_
+      TRUE                    ~ NA_real_
     )
   )
 
+#write.csv(s2s_corr, "data/bespoke_datasets/s2s_corr.csv")
 ```
 
-# Remove clutter
+# Remove clutter and filter excluded stations
 ```{r}
+stationtest <- s2s_corr %>% filter(cm_group == "dwr_ncro")
+unique(stationtest$cm_station) # all from excluded list (station v discrete)
+excluded_stations <- c("ORI", "VCU", "WCI")   # sensors that do not track discrete chlorophyll
+s2s_corr <- s2s_corr %>% filter(!cm_station %in% excluded_stations)
 rm(list = setdiff(ls(), "s2s_corr"))
 ```
 
 # View comparison
 ```{r}
-ggplot(s2s_corr, aes(x = log(sb_corr_fchl), y = log(cm_corr_fchl), colour = cm_group)) +
+ggplot(s2s_corr, aes(x = sb_corr_fchl, y = cm_corr_fchl, colour = cm_group)) +
   geom_point(alpha = 0.7, size = 2) +
   geom_abline(slope = 1, intercept = 0) +
+  scale_x_log10() +
+  scale_y_log10() +
   labs(x = "USGS mapping chlorophyll, corrected (µg/L)",
        y = "Station chlorophyll, corrected (µg/L)",
        colour = "Station group") +
   theme_minimal()
 
-#only Temp corr
-ggplot(s2s_corr, aes(x = log(sb_tempcorr_fchl), y = log(cm_tempcorr_fchl), colour = cm_group)) +
+# only temperature-corrected
+ggplot(s2s_corr, aes(x = sb_tempcorr_fchl, y = cm_tempcorr_fchl, colour = cm_group)) +
   geom_point(alpha = 0.7, size = 2) +
   geom_abline(slope = 1, intercept = 0) +
-  labs(x = "USGS mapping chlorophyll, Temp corrected (µg/L)",
-       y = "Station chlorophyll, Temp corrected (µg/L)",
+  scale_x_log10() +
+  scale_y_log10() +
+  labs(x = "USGS mapping chlorophyll, temp corrected (µg/L)",
+       y = "Station chlorophyll, temp corrected (µg/L)",
        colour = "Station group") +
   theme_minimal()
 ```
 
-##Stats
-```{r}
 
+## Stats
+```{r}
 # measurements: short name = column in s2s_corr
 measures <- c(
-  sb_both = "sb_corr_fchl",       # mapping, temperature + instrument corrected (reference)
+  sb_temp = "sb_tempcorr_fchl",   # mapping as reported (temperature-corrected)
   cm_raw  = "cm_fchl_ugl",        # station, raw
   cm_temp = "cm_tempcorr_fchl",   # station, temperature corrected
-  cm_both = "cm_corr_fchl"        # station, temperature + instrument corrected
+  sb_both = "sb_corr_fchl",       # mapping + instrument correction: REFERENCE
+  cm_both = "cm_corr_fchl"        # station + instrument correction (evaluated, not adopted)
 )
 
 station_col  <- "cm_station"   # column in s2s_corr identifying the station
@@ -270,25 +282,13 @@ pw <- s2s_corr %>%
          cm_station = .data[[station_col]]) %>%
   filter(cm_fchl_ugl      <= max_ugl,
          sb_tempcorr_fchl <= max_ugl) %>%                 # values as reported
-  select(pair_id, cm_group, cm_station, all_of(measures)) %>%
-  pivot_longer(-c(pair_id, cm_group, cm_station),
+  select(pair_id, cm_group, cm_station, cm_instrument, all_of(measures)) %>%
+  pivot_longer(-c(pair_id, cm_group, cm_station, cm_instrument),
                names_to = "measure", values_to = "value") %>%
   group_by(cm_group, pair_id) %>%
   filter(all(!is.na(value) & value > 0)) %>%              # complete pairs only
   ungroup() %>%
   pivot_wider(names_from = measure, values_from = value)
-
-# network-level DWR ratio corrections (computed from the data)
-dwr_factors <- pw %>%
-  filter(cm_group %in% c("dwr_ncro", "dwr_rtm")) %>%
-  group_by(cm_group) %>%
-  summarise(factor = exp(mean(log(sb_both) - log(cm_both))))
-dwr_factors
-
-pw <- pw %>%
-  left_join(dwr_factors, by = "cm_group") %>%
-  mutate(cm_ratio = cm_both * coalesce(factor, 1)) %>%     # USGS: factor = 1
-  select(-factor)
 
 # pairs per group, and how many the 50 µg/L filter removed
 count(pw, cm_group)
@@ -327,66 +327,74 @@ pairwise_tbl <- pw %>%
 print(pairwise_tbl, n = Inf, width = Inf)
 ```
 
-# 2. Agreement with fully corrected mapping  (`stages` chunk)
+# 2. Agreement with instrument-corrected mapping  (`stages` chunk)
+
+The instrument-corrected mapping sensor is the reference. Each scenario compares it with the station values at one stage of correction.
 
 ```{r}
 #| label: stages
-stages <- tribble(
-  ~scenario,                                   ~sb,       ~cm,
-  "1 Full mapping vs raw station",             "sb_both", "cm_raw",
-  "2 Full mapping vs temp station",            "sb_both", "cm_temp",
-  "3 Full mapping vs full station",            "sb_both", "cm_both",
-  "4 Full mapping vs ratio-corrected station", "sb_both", "cm_ratio"
-)
-
-stage_long <- pmap_dfr(stages, function(scenario, sb, cm) {
-  pw %>%
-    transmute(pair_id, cm_group, cm_station, scenario,
-              sb_val = .data[[sb]], cm_val = .data[[cm]])
-}) %>%
-  mutate(log_diff = log(sb_val) - log(cm_val),     # mapping / station
-         ratio    = sb_val / cm_val,
-         gmean    = sqrt(sb_val * cm_val),
-         scenario = factor(scenario, levels = stages$scenario))
-
-# pair-level summary
-stage_summary <- stage_long %>%
-  group_by(scenario, cm_group) %>%
-  summarise(
-    n       = n(),
-    bias    = exp(mean(log_diff)),
-    bias_lo = exp(mean(log_diff) - qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
-    bias_hi = exp(mean(log_diff) + qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
-    sd_log  = sd(log_diff),
-    lower   = exp(mean(log_diff) - 1.96 * sd(log_diff)),
-    upper   = exp(mean(log_diff) + 1.96 * sd(log_diff)),
-    slope   = coef(lm(log_diff ~ log(gmean)))[2],
-    slope_p = summary(lm(log_diff ~ log(gmean)))$coefficients[2, 4],
-    .groups = "drop"
-  )
-
-# mixed-model bias (random intercept for station)
-mm_bias <- stage_long %>%
-  group_by(scenario, cm_group) %>%
-  group_modify(function(d, key) {
-    m  <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
-    ci <- confint(m, parm = "(Intercept)", method = "Wald")
-    tibble(bias_mm = exp(fixef(m)[1]), bias_mm_lo = exp(ci[1]), bias_mm_hi = exp(ci[2]))
+# builds the long pair table and the summary for any set of scenarios
+build_stages <- function(stages, data = pw) {
+  long <- pmap_dfr(stages, function(scenario, sb, cm) {
+    data %>%
+      transmute(pair_id, cm_group, cm_station, scenario,
+                sb_val = .data[[sb]], cm_val = .data[[cm]])
   }) %>%
-  ungroup()
+    mutate(log_diff = log(sb_val) - log(cm_val),     # mapping / station
+           ratio    = sb_val / cm_val,
+           gmean    = sqrt(sb_val * cm_val),
+           scenario = factor(scenario, levels = stages$scenario))
 
-stage_summary <- stage_summary %>%
-  left_join(mm_bias, by = c("scenario", "cm_group")) %>%
-  arrange(cm_group, scenario)
+  # pair-level summary
+  summ <- long %>%
+    group_by(scenario, cm_group) %>%
+    summarise(
+      n       = n(),
+      bias    = exp(mean(log_diff)),
+      bias_lo = exp(mean(log_diff) - qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
+      bias_hi = exp(mean(log_diff) + qt(0.975, n - 1) * sd(log_diff) / sqrt(n)),
+      sd_log  = sd(log_diff),
+      lower   = exp(mean(log_diff) - 1.96 * sd(log_diff)),
+      upper   = exp(mean(log_diff) + 1.96 * sd(log_diff)),
+      slope   = coef(lm(log_diff ~ log(gmean)))[2],
+      slope_p = summary(lm(log_diff ~ log(gmean)))$coefficients[2, 4],
+      .groups = "drop"
+    )
+
+  # mixed-model bias (random intercept for station)
+  mm <- long %>%
+    group_by(scenario, cm_group) %>%
+    group_modify(function(d, key) {
+      m  <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
+      ci <- confint(m, parm = "(Intercept)", method = "Wald")
+      tibble(bias_mm = exp(fixef(m)[1]), bias_mm_lo = exp(ci[1]), bias_mm_hi = exp(ci[2]))
+    }) %>%
+    ungroup()
+
+  list(long    = long,
+       summary = summ %>%
+         left_join(mm, by = c("scenario", "cm_group")) %>%
+         arrange(cm_group, scenario))
+}
+
+stages <- tribble(~scenario, ~sb, ~cm,
+  "1 Corrected mapping vs raw station",                   "sb_both", "cm_raw",
+  "2 Corrected mapping vs temperature-corrected station", "sb_both", "cm_temp",
+  "3 Corrected mapping vs instrument-corrected station",  "sb_both", "cm_both")
+
+res           <- build_stages(stages)
+stage_long    <- res$long
+stage_summary <- res$summary
 
 print(stage_summary, n = Inf, width = Inf)
 ```
 
-# 3. Station-level checks (fully corrected station)
+# 3. Station-level checks (instrument-corrected station)
 
 ```{r}
 #| label: station-checks
-full <- stage_long %>% filter(scenario == "3 Full mapping vs full station")
+full <- stage_long %>%
+  filter(scenario == "3 Corrected mapping vs instrument-corrected station")
 
 # typical ratio at each station
 full %>%
@@ -413,13 +421,13 @@ full %>%
 ```{r}
 #| label: change
 change_pairs <- stage_long %>%
-  filter(scenario %in% c("2 Full mapping vs temp station",
-                         "3 Full mapping vs full station")) %>%
+  filter(scenario %in% c("2 Corrected mapping vs temperature-corrected station",
+                         "3 Corrected mapping vs instrument-corrected station")) %>%
   mutate(abs_ld = abs(log_diff),
          stage  = if_else(startsWith(as.character(scenario), "2"), "temp", "both")) %>%
   select(pair_id, cm_group, cm_station, stage, abs_ld) %>%
   pivot_wider(names_from = stage, values_from = abs_ld) %>%
-  mutate(change = both - temp)                      # negative = closer agreement
+  mutate(change = both - temp)                      # negative = closer with instrument correction
 
 change_pairs %>%
   group_by(cm_group) %>%
@@ -431,7 +439,192 @@ change_pairs %>%
 summary(s2s_corr$dt_min_nearest)
 ```
 
-# 5. Bland–Altman plots by group
+# 5. CEMP correction
+
+The correction goes directly from temperature-corrected CEMP to corrected mapping, without the station instrument correction. Three forms are compared first on all CEMP pairs, each tested by leaving out one station at a time.
+
+## 5.1 Pooled fits
+
+```{r}
+#| label: cemp-fits
+cemp <- pw %>% filter(cm_group == "dwr_rtm") %>%
+  mutate(lx = log(cm_temp), ly = log(sb_both))
+
+fits <- list(
+  flat_temp = function(d) c(a = mean(d$ly - d$lx), b = 1),
+  ols       = function(d) coef(lm(ly ~ lx, d)) %>% setNames(c("a", "b")),
+  sma       = function(d) { b <- sd(d$ly) / sd(d$lx) * sign(cor(d$lx, d$ly))
+                            c(a = mean(d$ly) - b * mean(d$lx), b = b) }
+)
+
+loso <- map_dfr(unique(cemp$cm_station), function(s) {
+  tr <- filter(cemp, cm_station != s); te <- filter(cemp, cm_station == s)
+  imap_dfr(fits, function(f, nm) {
+    p <- f(tr)
+    tibble(model = nm, cm_station = s, cm_temp = te$cm_temp,
+           err = te$ly - (p["a"] + p["b"] * te$lx))
+  })
+})
+
+# held-out bias, overall and by CEMP concentration tertile
+loso %>%
+  mutate(band = cut(cm_temp, quantile(cemp$cm_temp, 0:3/3), include.lowest = TRUE)) %>%
+  group_by(model, band) %>%
+  summarise(n = n(), bias = exp(mean(err)), sd_log = sd(err), .groups = "drop") %>%
+  bind_rows(loso %>% group_by(model) %>%
+              summarise(band = "all", n = n(), bias = exp(mean(err)), sd_log = sd(err)))
+
+# full-data coefficients
+map_dfr(fits, ~ as_tibble_row(.x(cemp)), .id = "model")
+```
+
+SMA is preferred: ordinary regression is level across bands by construction but compresses the record (slope well below 1). The next question is whether one curve fits both CEMP instruments.
+
+## 5.2 Does the offset differ by instrument?
+
+```{r}
+#| label: cemp-instrument
+cemp %>% count(cm_instrument)
+
+# offset by instrument, temperature-corrected CEMP (station effect)
+lmer(ly - lx ~ cm_instrument + (1 | cm_station), data = cemp) %>% summary()
+
+# SMA fit per instrument
+cemp %>%
+  group_by(cm_instrument) %>%
+  group_modify(~ as_tibble_row(fits$sma(.x)) %>% mutate(n = nrow(.x), multiplier = exp(a)))
+```
+
+The instruments differ. Part of the difference is chlorrectR itself: its EXO correction raises EXO values, while the 6600 correction leaves values unchanged. After chlorrectR the instruments sit closer together.
+
+```{r}
+#| label: cemp-instrument-chlorrectr
+# instrument difference after chlorrectR (6600 cm_both = cm_temp)
+lmer(log(sb_both) - log(cm_both) ~ cm_instrument + (1 | cm_station), data = cemp) %>% summary()
+```
+
+## 5.3 Where, when and how stable
+
+Instrument is tied to time: every 6600 pair is from 2015–2019, and every station with a 6600 later switched to EXO. The 6600 offset cannot be separated from that era's calibration practice.
+
+```{r}
+#| label: cemp-instrument-years
+s2s_corr %>%
+  filter(cm_group == "dwr_rtm", cm_station %in% cemp$cm_station) %>%
+  mutate(year = year(sb_date)) %>%
+  count(cm_station, cm_instrument, year) %>%
+  pivot_wider(names_from = cm_instrument, values_from = n, values_fill = 0) %>%
+  print(n = Inf)
+
+# station-bootstrap SMA slope and multiplier per instrument
+set.seed(1)
+cemp %>%
+  group_by(cm_instrument) %>%
+  group_modify(function(d, key) {
+    st <- unique(d$cm_station)
+    b <- replicate(2000, {
+      dd <- map_dfr(sample(st, replace = TRUE), ~ filter(d, cm_station == .x))
+      fits$sma(dd)
+    })
+    tibble(n_stations = length(st),
+           cemp_lo = min(d$cm_temp), cemp_hi = max(d$cm_temp),
+           b_lo = quantile(b["b", ], 0.025), b_hi = quantile(b["b", ], 0.975),
+           mult_lo = exp(quantile(b["a", ], 0.025)), mult_hi = exp(quantile(b["a", ], 0.975)))
+  })
+```
+
+## 5.4 Held-out comparison: pooled vs per instrument
+
+```{r}
+#| label: cemp-loso-instrument
+loso_inst <- map_dfr(unique(cemp$cm_station), function(s) {
+  tr <- filter(cemp, cm_station != s); te <- filter(cemp, cm_station == s)
+  p_pool  <- fits$sma(tr)
+  p_i     <- tr %>% split(.$cm_instrument) %>% map(fits$sma)
+  p_6600f <- fits$flat_temp(filter(tr, cm_instrument == "6600"))
+  te %>% mutate(
+    pooled        = ly - (p_pool["a"] + p_pool["b"] * lx),
+    by_instrument = ly - map2_dbl(cm_instrument, lx, function(i, x)
+      if (is.null(p_i[[i]])) NA_real_ else p_i[[i]]["a"] + p_i[[i]]["b"] * x),
+    exo_sma_6600_flat = ly - if_else(cm_instrument == "EXO",
+                                     p_i$EXO["a"] + p_i$EXO["b"] * lx,
+                                     p_6600f["a"] + lx))
+})
+
+loso_inst %>%
+  pivot_longer(c(pooled, by_instrument, exo_sma_6600_flat), names_to = "fit", values_to = "err") %>%
+  group_by(fit, cm_instrument) %>%
+  summarise(n = sum(!is.na(err)), bias = exp(mean(err, na.rm = TRUE)),
+            sd_log = sd(err, na.rm = TRUE), .groups = "drop") %>%
+  arrange(cm_instrument, fit)
+```
+
+Per-instrument fits remove the bias that the pooled fit leaves (pooled over-corrects 6600 data by about 35%). The 6600 slope is unstable (wide bootstrap interval), so a constant factor is kept for the 6600 if it scatters less than the 6600 power law.
+
+## 5.5 EXO slope checks
+
+```{r}
+#| label: cemp-exo-slope
+cemp_exo <- filter(cemp, cm_instrument == "EXO")
+
+# Bland–Altman slope on temperature-corrected EXO
+cemp_exo %>% mutate(lr = ly - lx, lg = (ly + lx) / 2) %>%
+  lm(lr ~ lg, data = .) %>% broom::tidy(conf.int = TRUE)
+
+# leave-one-station-out SMA slope
+map_dfr(unique(cemp_exo$cm_station), function(s) {
+  d <- filter(cemp_exo, cm_station != s)
+  tibble(dropped = s, b = fits$sma(d)["b"])
+}) %>% arrange(b)
+```
+
+## 5.6 Adopted CEMP correction
+
+EXO: SMA power law. 6600: constant factor (historical data, 2015–2019). Both apply to temperature-corrected CEMP fluorescence within the fitted range. No correction is adopted for USGS stations.
+
+```{r}
+#| label: cemp-adopted
+p_exo  <- fits$sma(cemp_exo)
+p_6600 <- fits$flat_temp(filter(cemp, cm_instrument == "6600"))
+
+tibble(instrument = c("EXO", "6600"),
+       multiplier = c(exp(p_exo["a"]), exp(p_6600["a"])),
+       exponent   = c(p_exo["b"], 1),
+       min_ugl    = c(min(cemp_exo$cm_temp), min(cemp$cm_temp[cemp$cm_instrument == "6600"])),
+       max_ugl    = c(max(cemp_exo$cm_temp), max(cemp$cm_temp[cemp$cm_instrument == "6600"])))
+
+pw <- pw %>%
+  select(-any_of("cm_adopted")) %>%
+  mutate(cm_adopted = case_when(
+    cm_group == "dwr_rtm" & cm_instrument == "EXO"  ~ exp(p_exo["a"]) * cm_temp^p_exo["b"],
+    cm_group == "dwr_rtm" & cm_instrument == "6600" ~ exp(p_6600["a"]) * cm_temp,
+    TRUE ~ cm_temp))                                   # USGS: temperature-corrected only
+```
+
+# 6. Agreement after the adopted correction
+
+```{r}
+#| label: stages-adopted
+stages <- bind_rows(stages, tribble(~scenario, ~sb, ~cm,
+  "4 Corrected mapping vs adopted station correction", "sb_both", "cm_adopted"))
+
+res           <- build_stages(stages)
+stage_long    <- res$long
+stage_summary <- res$summary
+
+print(stage_summary, n = Inf, width = Inf)
+
+# CEMP after correction, by instrument
+stage_long %>%
+  filter(scenario == "4 Corrected mapping vs adopted station correction", cm_group == "dwr_rtm") %>%
+  left_join(select(pw, pair_id, cm_instrument), by = "pair_id") %>%
+  group_by(cm_instrument) %>%
+  summarise(n = n(), bias = exp(mean(log_diff)), sd_log = sd(log_diff),
+            lower = exp(mean(log_diff) - 1.96 * sd(log_diff)),
+            upper = exp(mean(log_diff) + 1.96 * sd(log_diff)))
+```
+
+# 7. Bland–Altman plots by group
 
 ```{r}
 #| label: plot
@@ -451,28 +644,30 @@ ggplot(stage_long, aes(x = gmean, y = ratio)) +
   scale_y_log10() +
   facet_grid(scenario ~ cm_group, labeller = labeller(scenario = label_wrap_gen(18))) +
   labs(x = "Geometric mean of methods (µg/L)",
-       y = "Fully corrected mapping / Station (ratio)")
+       y = "Richardson bias-corrected mapping / station (ratio)")
 ```
 
-# 6. Compact Bland–Altman plot (groups as colour)
+# 8. Compact Bland–Altman plot (Figure 1)
+
+USGS stations in panel 4 are temperature-corrected only.
 
 ```{r}
 #| label: plot-compact
 #| fig-height: 8
 #| fig-width: 10
-group_cols   <- c(dwr_ncro = "#E69F00", dwr_rtm = "#0072B2", usgs = "#009E73")  # Okabe–Ito
-group_labels <- c(dwr_ncro = "DWR NCRO", dwr_rtm = "DWR RTM", usgs = "USGS")
+group_cols   <- c(dwr_rtm = "#E69F00", usgs = "#009E73")  # Okabe–Ito
+group_labels <- c(dwr_rtm = "DWR CEMP", usgs = "USGS")
 
 scenario_labels <- c(
-  "1 Full mapping vs raw station"             = "Raw station",
-  "2 Full mapping vs temp station"            = "Temperature-corrected station",
-  "3 Full mapping vs full station"            = "Fully corrected station",
-  "4 Full mapping vs ratio-corrected station" = "Fully corrected + DWR ratio correction"
+  "1 Corrected mapping vs raw station"                   = "Raw station data",
+  "2 Corrected mapping vs temperature-corrected station" = "Temperature-corrected station data",
+  "3 Corrected mapping vs instrument-corrected station"  = "Richardson bias-corrected station data",
+  "4 Corrected mapping vs adopted station correction"    = "Bespoke CEMP-corrected station data"
 )
 
-compact_long <- stage_long %>% arrange(desc(cm_group == "dwr_rtm"))   # RTM drawn first
+compact_long <- stage_long %>% arrange(desc(cm_group == "dwr_rtm"))   # CEMP drawn first
 
-ggplot(compact_long, aes(x = gmean, y = ratio, colour = cm_group)) +
+fig1 <- ggplot(compact_long, aes(x = gmean, y = ratio, colour = cm_group)) +
   geom_hline(yintercept = 1, colour = "grey40", linetype = "dotted") +
   geom_point(alpha = 0.4, size = 1.2) +
   geom_hline(data = plot_stats, aes(yintercept = bias_mm, colour = cm_group),
@@ -486,8 +681,11 @@ ggplot(compact_long, aes(x = gmean, y = ratio, colour = cm_group)) +
   scale_colour_manual(values = group_cols, labels = group_labels) +
   facet_wrap(~ scenario, nrow = 2, labeller = as_labeller(scenario_labels)) +
   labs(x = "Geometric mean of methods (µg/L)",
-       y = "Fully corrected mapping / Station (ratio)",
+       y = "Richardson bias-corrected mapping / station (ratio)",
        colour = NULL) +
   theme_bw() +
   theme(legend.position = "bottom")
+
+fig1
+ggsave("figures/ba_sensor_pairs.png", fig1, width = 10, height = 8, dpi = 300)
 ```

@@ -1,0 +1,377 @@
+---
+title: "Chlorophyll data comparison, discrete, and sensor by lab and/or group"
+format: html
+Author: Emily Richardson
+---
+
+# 1. Setup
+
+```{r}
+#| label: setup
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(tibble)
+library(lubridate)
+library(lme4)
+library(lmerTest)
+library(broom)
+library(ggplot2)
+
+sensor_v_ds_df <- read.csv("data/bespoke_datasets/sensor_v_ds_df.csv")
+s2s_corr       <- read.csv("data/bespoke_datasets/s2s_corr.csv")   # sensor-to-sensor pairs
+
+max_ugl           <- 50                        # sensor readings unreliable above this
+excluded_stations <- c("ORI", "VCU", "WCI")    # NCRO sensors that do not track discrete chl
+
+# route A comes from the separate discrete-to-discrete analysis
+route_a <- tibble(route = "A: direct discrete pairs", n = 13,
+                  ratio = 0.49, lo = 0.36, hi = 0.66)
+
+# adopted correction and sensitivity taper
+r_bryte     <- 0.56
+taper_sens  <- c(10, 20)   # sensitivity only: full correction below 10, none above 20 µg/L
+```
+
+# 2. Load and clean the paired data
+
+USGS mapping fChl is reported already temperature-corrected, so the temperature
+correction is applied to station sensors only.
+
+```{r}
+#| label: clean
+raw <- sensor_v_ds_df %>%
+  select(-any_of("X")) %>%
+  mutate(ds_date = as.Date(ds_date),
+         cm_date = as.Date(cm_date),
+         across(c(ds_chl_ugl, cm_chl_ugl, cm_avg_temp, dist_m),
+                ~ suppressWarnings(as.numeric(.x))))
+
+count(raw, ds_lab)
+count(raw, platform, cm_sample_type)
+
+pairs_s <- raw %>%
+  transmute(ds_id = ds_sample_id, ds_date, ds_station,
+            ds_lat = ds_latitude, ds_lon = ds_longitude,
+            ds_group, ds_lab,
+            ds_lab_grp  = if_else(ds_lab == "bryte", "bryte", "usgs"),
+            ds_chl      = ds_chl_ugl,
+            cm_id       = cm_sample_id, cm_date,
+            cm_platform = platform,
+            cm_group    = if_else(platform == "mapping", "usgs_mapping", cm_group),
+            cm_station  = if_else(platform == "mapping", paste0("map_", cm_date), cm_station),
+            cm_instrument     = cm_sample_type,
+            cm_chl_raw  = cm_chl_ugl, cm_wtemp = cm_avg_temp,waterbody, dist_m) %>%
+  filter(ds_chl > 0, cm_chl_raw > 0,
+         ds_chl <= max_ugl, cm_chl_raw <= max_ugl,
+         cm_platform == "mapping" | !is.na(cm_wtemp),
+         !cm_station %in% excluded_stations) %>%
+  group_by(ds_id, cm_platform) %>%                       # nearest sensor per platform
+  slice_min(dist_m, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(cm_tchl  = if_else(cm_platform == "mapping",
+                            cm_chl_raw,                                  # already corrected
+                            cm_chl_raw / (1 + 0.01 * (cm_wtemp - 25))),
+         log_diff = log(ds_chl) - log(cm_tchl),                          # discrete / sensor
+         gmean    = sqrt(ds_chl * cm_tchl),
+         bryte    = ds_lab_grp == "bryte",
+         year     = year(ds_date))
+
+nrow(raw); nrow(pairs_s)
+count(pairs_s, cm_platform, cm_group, ds_lab_grp)
+```
+
+# 3. Reference check
+
+USGS discrete samples should agree with USGS sensors.
+
+```{r}
+#| label: reference-check
+pairs_s %>%
+  filter(ds_lab_grp == "usgs", cm_group %in% c("usgs_cawsc", "usgs_mapping")) %>%
+  group_by(cm_group) %>%
+  group_modify(function(d, key) {
+    m  <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
+    ci <- confint(m, parm = "(Intercept)", method = "Wald")
+    tibble(n = nrow(d), ratio = exp(fixef(m)[1]), lo = exp(ci[1]), hi = exp(ci[2]))
+  })
+```
+
+# 4. Route B — Bryte vs USGS against the same sensors (CEMP EXO)
+
+CEMP is the only network with both labs; NCRO's USGS pairs were all at excluded stations.
+
+```{r}
+#| label: route-b
+
+lab_all <- pairs_s %>% filter(cm_group == "dwr_cemp")
+
+overlap <- lab_all %>%
+  group_by(ds_lab_grp) %>%
+  summarise(n = n(), q10 = quantile(gmean, 0.10), q90 = quantile(gmean, 0.90))
+overlap
+
+rng <- c(lo = max(overlap$q10), hi = min(overlap$q90))      # range both labs cover
+rng
+
+lab_dat <- lab_all %>% filter(gmean >= rng["lo"], gmean <= rng["hi"])
+
+count(lab_dat, cm_station, ds_lab_grp) %>%
+  pivot_wider(names_from = ds_lab_grp, values_from = n, values_fill = 0)
+
+m_b  <- lmer(log_diff ~ bryte + (1 | cm_station), data = lab_dat)
+ci_b <- confint(m_b, parm = "bryteTRUE", method = "Wald")
+route_b <- tibble(route = "B: same sensors (CEMP)", n = nrow(lab_dat),
+                  ratio = exp(fixef(m_b)["bryteTRUE"]), lo = exp(ci_b[1]), hi = exp(ci_b[2]))
+route_b
+```
+
+## Route B checks
+
+```{r}
+#| label: route-b-checks
+# (a) only stations sampled by both labs, fixed station effects
+both <- lab_dat %>%
+  group_by(cm_station) %>% filter(n_distinct(ds_lab_grp) == 2) %>% ungroup()
+m_within <- lm(log_diff ~ bryte + cm_station, data = both)
+ci_w <- confint(m_within)["bryteTRUE", ]
+tibble(check = "within-station only", n = nrow(both),
+       ratio = exp(coef(m_within)["bryteTRUE"]), lo = exp(ci_w[1]), hi = exp(ci_w[2]))
+
+# (b) calibration model: slope estimated rather than fixed at 1
+m_cal  <- lmer(log(ds_chl) ~ log(cm_tchl) + bryte + (1 | cm_station), data = lab_all)
+ci_cal <- confint(m_cal, parm = "bryteTRUE", method = "Wald")
+summary(m_cal)$coefficients
+tibble(check = "calibration", n = nrow(lab_all),
+       ratio = exp(fixef(m_cal)["bryteTRUE"]), lo = exp(ci_cal[1]), hi = exp(ci_cal[2]))
+
+# (c) lab/sensor ratios by station
+lab_dat %>%
+  group_by(cm_station, ds_lab_grp) %>%
+  summarise(n = n(), ratio_to_sensor = exp(mean(log_diff)), .groups = "drop")
+
+# (d) the CEMP sensor changed from 6600 to EXO: are the labs on the same yardstick?
+count(lab_dat, cm_instrument, ds_lab_grp) %>%
+  pivot_wider(names_from = ds_lab_grp, values_from = n, values_fill = 0)
+
+m_inst <- lmer(log_diff ~ bryte + cm_instrument + (1 | cm_station), data = lab_dat)
+ci_i   <- confint(m_inst, parm = "bryteTRUE", method = "Wald")
+
+exo    <- filter(lab_dat, cm_instrument == "EXO")
+m_exo  <- lmer(log_diff ~ bryte + (1 | cm_station), data = exo)
+ci_e   <- confint(m_exo, parm = "bryteTRUE", method = "Wald")
+
+bind_rows(
+  tibble(check = "instrument adjusted", n = nrow(lab_dat),
+         ratio = exp(fixef(m_inst)["bryteTRUE"]), lo = exp(ci_i[1]), hi = exp(ci_i[2])),
+  tibble(check = "EXO only", n = nrow(exo),
+         ratio = exp(fixef(m_exo)["bryteTRUE"]), lo = exp(ci_e[1]), hi = exp(ci_e[2])))
+
+# Route B adopted: CEMP EXO pairs only.
+# All 34 Bryte pairs on 6600 sensors lack a USGS counterpart (USGS at CEMP is EXO only),
+# and the 6600 reads higher than the EXO, so mixed pairs bias the comparison.
+lab_all <- filter(lab_all, cm_instrument == "EXO")
+lab_dat <- filter(lab_dat, cm_instrument == "EXO")
+
+route_b <- tibble(route = "B: same sensors (CEMP EXO)", n = nrow(lab_dat),
+                  ratio = exp(fixef(m_exo)["bryteTRUE"]), lo = exp(ci_e[1]), hi = exp(ci_e[2]))
+route_b
+```
+
+# 5. Route C — Bryte vs USGS mapping
+
+```{r}
+#| label: route-c
+map_bryte <- pairs_s %>% filter(cm_platform == "mapping", ds_lab_grp == "bryte")
+count(map_bryte, ds_date)
+
+tt <- t.test(map_bryte$log_diff)
+route_c <- tibble(route = "C: USGS mapping", n = nrow(map_bryte),
+                  ratio = exp(tt$estimate), lo = exp(tt$conf.int[1]), hi = exp(tt$conf.int[2]))
+route_c
+```
+
+# 6. Combined estimate
+
+```{r}
+#| label: combined
+routes <- bind_rows(route_a, route_b, route_c)
+routes %>% mutate(across(c(ratio, lo, hi), ~ round(.x, 2)))
+
+comb <- routes %>%
+  mutate(est = log(ratio),
+         se  = (log(hi) - log(lo)) / (2 * 1.96),     # SE recovered from the 95% CI
+         w   = 1 / se^2)
+est_c <- sum(comb$w * comb$est) / sum(comb$w)
+Q     <- sum(comb$w * (comb$est - est_c)^2)
+
+tibble(combined_ratio  = exp(est_c),
+       lo              = exp(est_c - 1.96 / sqrt(sum(comb$w))),
+       hi              = exp(est_c + 1.96 / sqrt(sum(comb$w))),
+       Q               = Q,
+       p_heterogeneity = pchisq(Q, df = nrow(comb) - 1, lower.tail = FALSE))
+
+r_bryte <- round(exp(est_c), 2)   # adopted Bryte/USGS ratio
+r_bryte
+```
+
+# 7. Concentration and time
+
+```{r}
+#| label: dependence
+# lab x concentration interaction (> 0 would mean labs converge at higher conc)
+m_conc <- lmer(log_diff ~ bryte * log(gmean) + (1 | cm_station), data = lab_all)
+summary(m_conc)$coefficients
+
+# share of Bryte samples above concentration thresholds
+pairs_s %>% filter(bryte) %>%
+  summarise(n = n(), above_6 = mean(ds_chl > 6), above_10 = mean(ds_chl > 10),
+            above_15 = mean(ds_chl > 15))
+
+# by period (estimable only where both labs have data)
+lab_dat %>%
+  mutate(period = cut(year, c(2000, 2012, 2018, 2030),
+                      labels = c("to 2012", "2013–2018", "2019 on"))) %>%
+  count(period, ds_lab_grp) %>%
+  pivot_wider(names_from = ds_lab_grp, values_from = n, values_fill = 0)
+
+lab_dat %>%
+  mutate(period = cut(year, c(2000, 2012, 2018, 2030),
+                      labels = c("to 2012", "2013–2018", "2019 on"))) %>%
+  group_by(period) %>%
+  filter(n_distinct(ds_lab_grp) == 2, sum(!bryte) >= 5) %>%
+  group_modify(~ tidy(lm(log_diff ~ bryte, data = .x), conf.int = TRUE) %>%
+                 filter(term == "bryteTRUE") %>%
+                 transmute(n = nrow(.x), ratio = exp(estimate),
+                           lo = exp(conf.low), hi = exp(conf.high)))
+```
+
+# 8. Sensor-to-sensor check (implied Bryte/USGS ratio)
+
+Implied Bryte/USGS = (Bryte / DWR sensor) ÷ (USGS mapping / DWR sensor),
+both on the temperature-corrected scale and banded by geometric mean.
+
+```{r}
+#| label: s2s-check
+bands <- c(0, 2, 5, 10, 20, 50)
+
+s2s <- s2s_corr %>%
+  mutate(cm_group = recode(cm_group, dwr_rtm = "dwr_cemp")) %>%
+  filter(cm_group %in% c("dwr_cemp"),
+         sb_tempcorr_fchl > 0, cm_tempcorr_fchl > 0,
+         sb_tempcorr_fchl <= max_ugl, cm_tempcorr_fchl <= max_ugl) %>%
+  mutate(ld   = log(sb_tempcorr_fchl) - log(cm_tempcorr_fchl),    # mapping / DWR station
+         band = cut(sqrt(sb_tempcorr_fchl * cm_tempcorr_fchl), bands))
+
+s2s_band <- s2s %>%
+  group_by(cm_group, band) %>%
+  summarise(n_s2s = n(), s2s_ratio = exp(mean(ld)), .groups = "drop")
+
+s2s_all <- s2s %>%
+  group_by(cm_group, cm_instrument) %>%
+  group_modify(function(d, key) {
+    m <- lmer(ld ~ 1 + (1 | cm_station), data = d)
+    tibble(n_s2s = nrow(d), s2s_ratio = exp(fixef(m)[1]))
+  }) %>%
+  ungroup()
+
+bryte_dwr <- pairs_s %>% filter(bryte, cm_group %in% unique(s2s$cm_group))
+
+# by band
+bryte_dwr %>%
+  mutate(band = cut(gmean, bands)) %>%
+  group_by(cm_group, band) %>%
+  summarise(n_bryte = n(), bryte_vs_sensor = exp(mean(log_diff)), .groups = "drop") %>%
+  left_join(s2s_band, by = c("cm_group", "band")) %>%
+  mutate(implied_bryte_ratio = bryte_vs_sensor / s2s_ratio) %>%
+  mutate(across(where(is.double), ~ round(.x, 2)))
+
+# overall, matched by instrument
+bryte_dwr %>%
+  group_by(cm_group, cm_instrument) %>%
+  group_modify(function(d, key) {
+    m <- lmer(log_diff ~ 1 + (1 | cm_station), data = d)
+    tibble(n_bryte = nrow(d), bryte_vs_sensor = exp(fixef(m)[1]))
+  }) %>%
+  ungroup() %>%
+  left_join(s2s_all, by = c("cm_group", "cm_instrument")) %>%
+  mutate(implied_bryte_ratio = bryte_vs_sensor / s2s_ratio) %>%
+  mutate(across(where(is.double), ~ round(.x, 2))) %>% print(width = Inf)
+```
+
+# 9. The correction
+
+Taper limits are arguments, so the function does not depend on global settings.
+
+```{r}
+#| label: correction
+# x: Bryte chlorophyll (µg/L); r: Bryte/USGS ratio
+# taper: NULL for a constant correction, or c(lo, hi) to fade it out in log space
+correct_bryte <- function(x, r = r_bryte, taper = NULL) {
+  w <- if (is.null(taper)) 1 else
+    pmin(1, pmax(0, (log(taper[2]) - log(x)) / (log(taper[2]) - log(taper[1]))))
+  exp(log(x) - log(r) * w)
+}
+
+# quick check
+tibble(x = c(1, 5, 10, 15, 20, 40)) %>%
+  mutate(adopted = correct_bryte(x), sensitivity = correct_bryte(x, taper = taper_sens))
+```
+
+## Effect of the correction against CEMP sensors
+
+```{r}
+#| label: correction-eval
+versions <- list(uncorrected = function(x) x,
+                 adopted     = function(x) correct_bryte(x),
+                 sensitivity = function(x) correct_bryte(x, taper = taper_sens))
+
+imap_dfr(versions, function(f, nm) {
+  d  <- lab_dat %>% mutate(ld = log(if_else(bryte, f(ds_chl), ds_chl)) - log(cm_tchl))
+  m  <- lmer(ld ~ bryte + (1 | cm_station), data = d)
+  ci <- confint(m, parm = "bryteTRUE", method = "Wald")
+  tibble(version = nm, bryte_vs_usgs = exp(fixef(m)["bryteTRUE"]),
+         lo = exp(ci[1]), hi = exp(ci[2]))
+}) %>% mutate(across(where(is.double), ~ round(.x, 2)))
+```
+
+## Plot
+
+```{r}
+#| label: plot
+#| fig-width: 11
+#| fig-height: 5
+plot_dat <- imap_dfr(versions, function(f, nm) {
+  lab_all %>%
+    mutate(ds_chl  = if_else(bryte, f(ds_chl), ds_chl),
+           ratio   = ds_chl / cm_tchl,
+           gmean   = sqrt(ds_chl * cm_tchl),
+           version = nm)
+}) %>%
+  mutate(version = factor(version, names(versions),
+                          labels = c("Uncorrected",
+                                     paste0("Adopted: / ", r_bryte),
+                                     paste0("Sensitivity: taper ", taper_sens[1], "–", taper_sens[2], " µg/L"))))
+
+ggplot(plot_dat, aes(gmean, ratio, colour = ds_lab_grp)) +
+  geom_hline(yintercept = 1, linetype = "dotted", colour = "grey40") +
+  geom_point(alpha = 0.4, size = 1.1) +
+  geom_smooth(method = "loess", formula = y ~ x, se = TRUE, span = 0.9) +
+  geom_rug(data = filter(plot_dat, ds_lab_grp == "usgs"), sides = "b", alpha = 0.6) +
+  scale_x_log10() + scale_y_log10() +
+  scale_colour_discrete(labels = c(bryte = "Bryte", usgs = "USGS")) +
+  facet_wrap(~ version) +
+  labs(x = "Geometric mean of discrete and sensor chlorophyll (µg/L)",
+       y = "Discrete / temperature-corrected sensor (ratio)",
+       colour = "Discrete lab", title = "CEMP EXO sensors") +
+  theme_bw() + theme(legend.position = "bottom")
+```
+
+
+```{r}
+# diagnostic only: route B without SJR
+m_nosjr <- lmer(log_diff ~ bryte + (1 | cm_station), data = filter(lab_dat, cm_station != "SJR"))
+ci_ns   <- confint(m_nosjr, parm = "bryteTRUE", method = "Wald")
+tibble(check = "EXO, without SJR", n = nrow(filter(lab_dat, cm_station != "SJR")),
+       ratio = exp(fixef(m_nosjr)["bryteTRUE"]), lo = exp(ci_ns[1]), hi = exp(ci_ns[2]))
+```
